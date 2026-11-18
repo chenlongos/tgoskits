@@ -266,9 +266,12 @@ pub fn flush_tlb_range_all_cpus(start: VirtAddr, size: usize) -> Result<(), TlbS
 
 /// Flushes a TLB range on the CPUs selected by `cpu_mask`.
 ///
-/// Bit `n` targets logical CPU `n`. Every selected CPU must be online. An
-/// offline target is rejected before any invalidation is performed so callers
-/// cannot acknowledge an address-space receipt for a CPU that did not flush.
+/// Bit `n` targets logical CPU `n`. Every selected remote CPU must be online;
+/// an offline remote target is rejected before any invalidation is performed
+/// so callers cannot acknowledge an address-space receipt for a CPU that did
+/// not flush. The executing CPU is exempt from the online check: it always
+/// invalidates its own TLB locally, including during early boot before the
+/// IRQ framework has published any CPU as online.
 pub fn flush_tlb_range_on_cpus(
     cpu_mask: usize,
     start: VirtAddr,
@@ -381,7 +384,10 @@ fn flush_tlb_range_on_cpus_with(
     let mut first_error = None;
     for cpu_id in 0..runtime.cpu_count() {
         let selected = cpu_id < usize::BITS as usize && cpu_mask & (1usize << cpu_id) != 0;
-        if selected && !runtime.cpu_online(cpu_id) {
+        // The executing CPU can always invalidate its own TLB, even before
+        // the IRQ framework marks it online (early device probes run before
+        // `cpu_online`). The online bit only gates remote IPI targets.
+        if selected && cpu_id != current_cpu && !runtime.cpu_online(cpu_id) {
             return Err(TlbShootdownError::CpuOffline);
         }
     }
@@ -542,6 +548,32 @@ mod tests {
         assert_eq!(result, Err(TlbShootdownError::CpuOffline));
         assert_eq!(runtime.remote_mask.get(), 0);
         assert!(!runtime.local_flushed.get());
+        assert!(runtime.writes_synchronized.get());
+    }
+
+    #[test]
+    fn current_cpu_flushes_locally_before_irq_online_publication() {
+        // Early boot: device probes run before the IRQ framework marks any
+        // CPU online, so the TLB-ready mask is empty and an all-CPU flush
+        // selects only the executing CPU. The executing CPU can always
+        // invalidate its own TLB; the online bit only gates remote IPIs.
+        let runtime = ModelShootdown {
+            online: [false; 3],
+            remote_error: None,
+            remote_mask: Cell::new(0),
+            local_flushed: Cell::new(false),
+            writes_synchronized: Cell::new(false),
+        };
+
+        let result =
+            flush_tlb_range_on_cpus_with(&runtime, 1usize << 0, VirtAddr::from(0x4000), 0x2000);
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(runtime.remote_mask.get(), 0);
+        assert!(
+            runtime.local_flushed.get(),
+            "the executing CPU must be invalidated even before it is marked online"
+        );
         assert!(runtime.writes_synchronized.get());
     }
 
