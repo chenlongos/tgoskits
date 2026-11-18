@@ -36,7 +36,6 @@ use crate::{block::ProbeFdtBlock, mmio::iomap, soc::RockchipFdtPinctrlParser};
 
 const DWMMC_STABLE_REFERENCE_CLOCK: u32 = 50_000_000;
 const ROCKCHIP_DWMMC_CLKGEN_DIV: u32 = 2;
-const ENABLE_SD_SPEED_SELECTION: bool = true;
 const RK3588_CRU_BASE: usize = 0xfd7c_0000;
 const RK3588_CRU_SIZE: usize = 0x5c000;
 const RK3588_SDMMC_CON0: usize = 0x0c30;
@@ -141,6 +140,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         return Ok(());
     }
     let clock_setup = dwmmc_clock_setup(info)?;
+    let mut speed_selection = false;
     if let Some(setup) = clock_setup {
         info!(
             "rockchip-dwmmc: using ciu reference clock {} Hz",
@@ -148,7 +148,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         );
         host.set_reference_clock(setup.reference_clock);
         if is_rk3588_dwmmc(info) {
-            init_rk3588_sdmmc_phase(info, setup.reference_clock)?;
+            speed_selection = init_rk3588_sdmmc_phase(info, setup.reference_clock)?;
         }
         host.set_external_clock(setup.clock);
     } else {
@@ -182,7 +182,18 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let parts = host.into_parts();
     let mut card = SdMmcCard::new(parts.bus);
     card.set_diagnostic_identity(identity);
-    card.set_sd_speed_selection_enabled(ENABLE_SD_SPEED_SELECTION);
+    // High-speed SD selection needs a SoC-specific calibrated sample phase.
+    // Without it (e.g. RK3576, whose phase calibration is not implemented),
+    // 50 MHz bus clocks corrupt multi-block data transfers while single-block
+    // reads still pass, so stay at default speed until calibration lands.
+    card.set_sd_speed_selection_enabled(speed_selection);
+    if !speed_selection {
+        info!(
+            "rockchip-dwmmc: SD speed selection disabled for {}; no calibrated sample phase, \
+             staying at default speed",
+            info.node.path()
+        );
+    }
     let dev = BlockDevice::new_initializing(card, parts.irq, block_config, preference);
     let irq = probe.register_block(dev)?;
     info!("rockchip-dwmmc block device registered irq={:?}", irq);

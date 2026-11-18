@@ -9,10 +9,14 @@ use super::{
 };
 use crate::mmio::iomap;
 
+/// Configures the RK3588 SDMMC drive/sample phase and reports whether the
+/// calibration was actually applied. Callers gate high-speed SD selection on
+/// the returned flag: without a calibrated sample phase, faster bus clocks
+/// corrupt multi-block data transfers.
 pub(super) fn init_rk3588_sdmmc_phase(
     info: &FdtInfo<'_>,
     parent_rate: u32,
-) -> Result<(), OnProbeError> {
+) -> Result<bool, OnProbeError> {
     let has_drive_clk = info.find_clk_by_name("ciu-drive").is_some();
     let has_sample_clk = info.find_clk_by_name("ciu-sample").is_some();
     if !has_drive_clk || !has_sample_clk {
@@ -22,7 +26,7 @@ pub(super) fn init_rk3588_sdmmc_phase(
             has_drive_clk,
             has_sample_clk
         );
-        return Ok(());
+        return Ok(false);
     }
 
     let cru = iomap(RK3588_CRU_BASE, RK3588_CRU_SIZE)?;
@@ -42,7 +46,7 @@ pub(super) fn init_rk3588_sdmmc_phase(
         "rockchip-dwmmc: RK3588 SDMMC phase configured: drive={}deg sample={}deg parent={}Hz",
         RK3588_SDMMC_DRV_PHASE_DEG, RK3588_SDMMC_SAMPLE_PHASE_DEG, parent_rate
     );
-    Ok(())
+    Ok(true)
 }
 
 fn set_rk3588_mmc_phase(cru: NonNull<u8>, offset: usize, parent_rate: u32, degrees: u32) {
