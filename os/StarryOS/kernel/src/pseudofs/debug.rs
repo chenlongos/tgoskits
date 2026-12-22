@@ -115,7 +115,7 @@ fn run_rockchip_test_command(data: &[u8]) {
     let command = core::str::from_utf8(data).unwrap_or("").trim();
     let response = match command {
         "version" => String::from("OK version api=1 soc=rk3576\n"),
-        "clk list" => String::from("names=uart2,uart2-pclk,sdmmc0,sdmmc0-hclk\n"),
+        "clk list" => clk_list_response(),
         command if command.starts_with("clk get ") => run_clk_get(command),
         command if command.starts_with("clk is-enabled ") => run_clk_is_enabled(command),
         command if command.starts_with("clk enable ") => run_clk_enable(command),
@@ -151,15 +151,24 @@ fn run_rockchip_test_command(data: &[u8]) {
 }
 
 #[cfg(feature = "rk3576-test")]
-const CLK_UART2: usize = 147;
-#[cfg(feature = "rk3576-test")]
-const CLK_UART2_PCLK: usize = 136;
-#[cfg(feature = "rk3576-test")]
 const CLK_SDMMC0: usize = 303;
 #[cfg(feature = "rk3576-test")]
 const CLK_SDMMC0_HCLK: usize = 304;
 #[cfg(feature = "rk3576-test")]
 const RST_SDMMC0: u64 = 690;
+
+/// Baud (`sclk`) and bus (`pclk`) clock ids of the UARTs the bridge may drive,
+/// keyed by the `uartN` name used on the command line. Entries follow the
+/// `rockchip,rk3576-cru.h` binding ids; ports missing here are rejected even
+/// though the binding numbers them.
+#[cfg(feature = "rk3576-test")]
+const UART_CLOCKS: &[(&str, usize, usize)] = &[
+    ("uart2", 147, 136),
+    ("uart3", 148, 137),
+    ("uart4", 149, 138),
+    ("uart7", 152, 141),
+    ("uart10", 155, 144),
+];
 
 #[cfg(feature = "rk3576-test")]
 const PLL_BPLL: usize = 1;
@@ -180,10 +189,19 @@ const PLL_PPLL: usize = 9;
 const PLL_NAMES: &str = "bpll,lpll,vpll,aupll,cpll,gpll,ppll";
 
 #[cfg(feature = "rk3576-test")]
+fn uart_clock_ids(name: &str) -> Option<(usize, usize)> {
+    UART_CLOCKS
+        .iter()
+        .find(|(uart, _, _)| *uart == name)
+        .map(|&(_, sclk, pclk)| (sclk, pclk))
+}
+
+#[cfg(feature = "rk3576-test")]
 fn clock_id(name: &str) -> Option<usize> {
+    if let Some(uart) = name.strip_suffix("-pclk") {
+        return uart_clock_ids(uart).map(|(_, pclk)| pclk);
+    }
     match name {
-        "uart2" => Some(CLK_UART2),
-        "uart2-pclk" => Some(CLK_UART2_PCLK),
         "sdmmc0" => Some(CLK_SDMMC0),
         "sdmmc0-hclk" => Some(CLK_SDMMC0_HCLK),
         "bpll" => Some(PLL_BPLL),
@@ -193,8 +211,20 @@ fn clock_id(name: &str) -> Option<usize> {
         "cpll" => Some(PLL_CPLL),
         "gpll" => Some(PLL_GPLL),
         "ppll" => Some(PLL_PPLL),
-        _ => None,
+        _ => uart_clock_ids(name).map(|(sclk, _)| sclk),
     }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn clk_list_response() -> alloc::string::String {
+    use alloc::{format, string::String};
+    use core::fmt::Write;
+
+    let mut names = String::new();
+    for (uart, _, _) in UART_CLOCKS {
+        let _ = write!(names, "{uart},{uart}-pclk,");
+    }
+    format!("names={names}sdmmc0,sdmmc0-hclk\n")
 }
 
 #[cfg(feature = "rk3576-test")]
@@ -258,10 +288,9 @@ fn run_clk_disable(command: &str) -> alloc::string::String {
     use alloc::string::String;
 
     let name = command_argument(command, "clk disable ");
-    if name != "uart2" {
+    let Some((id, _)) = uart_clock_ids(name) else {
         return String::from("ERR EPERM clock not whitelisted\n");
-    }
-    let id = CLK_UART2;
+    };
     let before = match ax_driver::soc::rk3576_clk_is_enabled(id) {
         Ok(enabled) => enabled,
         Err(err) => return alloc::format!("ERR {err}\n"),
@@ -290,7 +319,7 @@ fn run_clk_disable(command: &str) -> alloc::string::String {
         );
     }
     alloc::format!(
-        "OK clk_disable name=uart2 observed={} restored={}\n",
+        "OK clk_disable name={name} observed={} restored={}\n",
         u8::from(observed),
         u8::from(restored)
     )
@@ -300,24 +329,24 @@ fn run_clk_disable(command: &str) -> alloc::string::String {
 fn run_clk_set(command: &str) -> alloc::string::String {
     use alloc::string::String;
 
-    const UART2_RATE_HZ: u64 = 24_000_000;
+    const UART_RATE_HZ: u64 = 24_000_000;
 
     let rest = command_argument(command, "clk set ");
     let mut parts = rest.split_whitespace();
     let name = parts.next().unwrap_or("");
     let rate_text = parts.next().unwrap_or("");
-    if name != "uart2" {
+    let Some((id, _)) = uart_clock_ids(name) else {
         return String::from("ERR EPERM clock not whitelisted\n");
-    }
+    };
     let rate_hz = match rate_text.parse::<u64>() {
         Ok(rate_hz) => rate_hz,
         Err(_) => return String::from("ERR EINVAL rate not allowed\n"),
     };
-    if rate_hz != UART2_RATE_HZ {
+    if rate_hz != UART_RATE_HZ {
         return String::from("ERR EINVAL rate not allowed\n");
     }
-    match ax_driver::soc::rk3576_clk_set_rate(CLK_UART2, rate_hz) {
-        Ok(actual) => alloc::format!("OK clk_set name=uart2 hz={actual}\n"),
+    match ax_driver::soc::rk3576_clk_set_rate(id, rate_hz) {
+        Ok(actual) => alloc::format!("OK clk_set name={name} hz={actual}\n"),
         Err(err) => alloc::format!("ERR {err}\n"),
     }
 }
@@ -401,6 +430,34 @@ fn run_pmu_status(command: &str) -> alloc::string::String {
     }
 }
 
+/// Resolves a `ttyS<N>` argument to a serial runtime the bridge may exercise.
+///
+/// The number is the one Starry assigns from the `/aliases serial<N>` cell, so
+/// acceptance follows driver registration rather than a fixed port. The runtime
+/// owning the active physical console stays unreachable: the service path and
+/// the emergency console share it (design §5.4 whitelist).
+#[cfg(feature = "rk3576-test")]
+fn resolve_uart_runtime(
+    tty: &str,
+) -> Result<&'static ax_runtime::serial::SerialRuntimeHandle, alloc::string::String> {
+    use alloc::{format, string::String};
+
+    let number = tty
+        .strip_prefix("ttyS")
+        .and_then(|suffix| suffix.parse::<usize>().ok())
+        .ok_or_else(|| String::from("ERR EINVAL uart name not ttyS<N>\n"))?;
+    let Some(runtime) = ax_runtime::serial::runtimes()
+        .iter()
+        .find(|serial| ax_runtime::console::tty_number(serial) == Some(number))
+    else {
+        return Err(format!("ERR ENOENT {tty} runtime not found\n"));
+    };
+    if ax_runtime::console::is_active(runtime) {
+        return Err(format!("ERR EPERM {tty} is the active console\n"));
+    }
+    Ok(runtime)
+}
+
 /// Diagnostic counter snapshot/reset for the whitelisted non-console port.
 /// `uart diag ttyS2` copies the worker counters; `uart diag-reset ttyS2`
 /// clears them. Read-only with respect to the service path.
@@ -414,14 +471,9 @@ fn run_uart_diag(command: &str, reset: bool) -> alloc::string::String {
         "uart diag "
     };
     let tty = command_argument(command, prefix);
-    if tty != "ttyS2" {
-        return alloc::string::String::from("ERR EPERM uart not whitelisted\n");
-    }
-    let Some(runtime) = ax_runtime::serial::runtimes()
-        .iter()
-        .find(|serial| ax_runtime::console::tty_number(serial) == Some(2))
-    else {
-        return alloc::string::String::from("ERR ENOENT ttyS2 runtime not found\n");
+    let runtime = match resolve_uart_runtime(tty) {
+        Ok(runtime) => runtime,
+        Err(err) => return err,
     };
     if reset {
         runtime.diag_reset();
@@ -463,14 +515,9 @@ fn run_uart_irq_count(command: &str) -> alloc::string::String {
     use alloc::format;
 
     let tty = command_argument(command, "uart irq-count ");
-    if tty != "ttyS2" {
-        return alloc::string::String::from("ERR EPERM uart not whitelisted\n");
-    }
-    let Some(runtime) = ax_runtime::serial::runtimes()
-        .iter()
-        .find(|serial| ax_runtime::console::tty_number(serial) == Some(2))
-    else {
-        return alloc::string::String::from("ERR ENOENT ttyS2 runtime not found\n");
+    let runtime = match resolve_uart_runtime(tty) {
+        Ok(runtime) => runtime,
+        Err(err) => return err,
     };
     let (handled, spurious, fault) = runtime.irq_counts();
     format!("OK uart_irq_count tty={tty} handled={handled} spurious={spurious} fault={fault}\n")
@@ -515,21 +562,17 @@ fn run_mem_map() -> alloc::string::String {
 /// One-shot internal-loopback self-test on the whitelisted non-console port.
 ///
 /// Runs the transaction through the serial runtime handle so the port lock and
-/// register gate exclude the worker and the emergency path. Only `ttyS2` is
-/// accepted; the console UART is never touched (design §5.4 whitelist).
+/// register gate exclude the worker and the emergency path. Any registered
+/// non-console port is accepted, the active console never is (design §5.4
+/// whitelist).
 #[cfg(feature = "rk3576-test")]
 fn run_uart_loopback_internal(command: &str) -> alloc::string::String {
-    use alloc::{format, string::String};
+    use alloc::format;
 
     let tty = command_argument(command, "uart loopback-internal ");
-    if tty != "ttyS2" {
-        return String::from("ERR EPERM uart not whitelisted\n");
-    }
-    let Some(runtime) = ax_runtime::serial::runtimes()
-        .iter()
-        .find(|serial| ax_runtime::console::tty_number(serial) == Some(2))
-    else {
-        return String::from("ERR ENOENT ttyS2 runtime not found\n");
+    let runtime = match resolve_uart_runtime(tty) {
+        Ok(runtime) => runtime,
+        Err(err) => return err,
     };
 
     let pattern: [u8; 32] = core::array::from_fn(|index| index as u8);
