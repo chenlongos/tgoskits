@@ -5,10 +5,10 @@
  *   bridge_absent (--expect-absent mode, for production kernels) the test
  *                 bridge node must NOT exist: /sys/kernel/debug/rockchip_test
  *                 is feature-gated and must never reach a production build
- *   device        /dev/ttyS2 exists and /dev/ttyS0 is still present
+ *   device        every selected UART node exists and /dev/ttyS0 is present
  *   bridge        read-only debugfs bridge answers the documented commands
- *   clk           UART2 baud clock is readable and matches the expected rate
- *   uart_loopback_internal  kernel-side MCR.LOOP data-path self-test on ttyS2
+ *   clk           every selected baud clock is readable at the expected rate
+ *   uart_loopback_internal  kernel-side MCR.LOOP data-path self-test per port
  *   uart_loopback ASCII TX/RX short on the 40-pin header returns the sent bytes
  *   loopback_binary  32-byte 0x00..0x1F pattern
  *   loopback_extreme 64-byte 0x00/0xFF/0x55/0xAA pattern
@@ -20,7 +20,7 @@
  *   pmu           read-only status of all nineteen RK3576 power domains
  *   uart_throughput  1.5 Mbaud full-duplex loopback throughput, >= 80 % of
  *                    the theoretical 150000 B/s (8N1)
- *   uart_irq      ttyS2 top-half IRQ count delta around the throughput run:
+ *   uart_irq      per-tty top-half IRQ count delta around the throughput run:
  *                 > 0 and no storm (at least 8 payload bytes per IRQ)
  *   mem           /proc/meminfo MemTotal above the 6 GiB board floor, the
  *                 read-only bridge `mem map` coverage vs MemTotal, a 32 MiB
@@ -33,7 +33,9 @@
  *   RK4D_GIC_OK / RK4D_GIC_IPI_OK / RK4D_GIC_SLICE_OK
  *   RK4D_PLL_INFO_OK / RK4D_PLL_GET_OK / RK4D_PLL_LOCK_OK / RK4D_PLL_SLICE_OK
  *   RK4D_PMU_LIST_OK / RK4D_PMU_STATUS_OK / RK4D_PMU_REJECT_OK / RK4D_PMU_OK
- *   RK4D_UART_LOOPBK_OK / RK4D_UART_THROUGHPUT / RK4D_UART_IRQ_OK / RK4D_UART_OK
+ *   RK4D_UART_CLK / RK4D_UART_LOOPBK_OK / RK4D_UART_THROUGHPUT /
+ *   RK4D_UART_IRQ_OK / RK4D_UART_OK (each carries tty=)
+ *   RK4D_UART_LIST <tty>=ok|console|no-device|no-bridge|error ...
  *   RK4D_MEM_INFO_OK / RK4D_MEM_MAP_OK / RK4D_MEM_STRESS_OK /
  *   RK4D_MEM_PATTERN_OK / RK4D_MEM_DMA_OK / RK4D_MEM_SLICE_OK
  *   RK4D_SLICE_LIST / RK4D_SLICE_OK
@@ -56,8 +58,14 @@
 #include <unistd.h>
 
 #define BRIDGE_PATH "/sys/kernel/debug/rockchip_test"
-#define UART2_PATH "/dev/ttyS2"
 #define UART0_PATH "/dev/ttyS0"
+#define UART_PATH_MAX 24
+/* --uart is repeatable, and the board exposes five testable ports today. */
+#define MAX_UARTS 8
+/* Must stay in sync with the bridge `clk list` answer. */
+#define CLK_LIST                                                        \
+    "names=uart2,uart2-pclk,uart3,uart3-pclk,uart4,uart4-pclk,"         \
+    "uart7,uart7-pclk,uart10,uart10-pclk,sdmmc0,sdmmc0-hclk"
 #define LOOPBACK_TEXT "RK4D-LOOP"
 #define LOOPBACK_LEN (sizeof(LOOPBACK_TEXT) - 1)
 #define LOOPBACK_TIMEOUT_MS 1000
@@ -103,6 +111,14 @@
 #define UART_IRQ_MAX_PER_BYTE 8
 
 static int failures;
+/* Selected tty names. uart2 stays the default so --all keeps the first-phase
+ * scope and only an explicit --uart widens it. */
+static const char *uart_names[MAX_UARTS] = { "ttyS2" };
+static int uart_count = 1;
+static int uart_explicit;
+/* Set while one port's loopback cases run, so every marker and failure line
+ * says which tty it belongs to without threading it through each helper. */
+static const char *current_uart;
 
 static void fail(const char *case_name, const char *format, ...)
 {
@@ -113,7 +129,36 @@ static void fail(const char *case_name, const char *format, ...)
     va_start(args, format);
     vprintf(format, args);
     va_end(args);
+    if (current_uart != NULL) {
+        printf(" tty=%s", current_uart);
+    }
     putchar('\n');
+}
+
+static int tty_number(const char *tty)
+{
+    const char *digit;
+
+    if (strncmp(tty, "ttyS", 4) != 0) {
+        return -1;
+    }
+    for (digit = tty + 4; *digit != '\0'; digit++) {
+        if (*digit < '0' || *digit > '9') {
+            return -1;
+        }
+    }
+    return digit == tty + 4 ? -1 : atoi(tty + 4);
+}
+
+static void tty_device_path(char *out, size_t n, const char *tty)
+{
+    snprintf(out, n, "/dev/%s", tty);
+}
+
+/* The ttyS<n> port is driven by the CRU clock named uart<n>. */
+static void tty_clock_name(char *out, size_t n, const char *tty)
+{
+    snprintf(out, n, "uart%s", tty + strlen("ttyS"));
 }
 
 static int bridge_write(const char *command)
@@ -166,16 +211,21 @@ static int bridge_command(const char *command, char *buffer, size_t capacity)
 static void check_device(void)
 {
     struct stat status;
+    char path[UART_PATH_MAX];
+    int i;
 
-    if (stat(UART2_PATH, &status) != 0 || !S_ISCHR(status.st_mode)) {
-        fail("device", "%s missing: %s", UART2_PATH, strerror(errno));
-        return;
-    }
     if (stat(UART0_PATH, &status) != 0 || !S_ISCHR(status.st_mode)) {
         fail("device", "%s missing: console regression", UART0_PATH);
         return;
     }
-    printf("RK4D_DEVICE %s %s ok\n", UART2_PATH, UART0_PATH);
+    for (i = 0; i < uart_count; i++) {
+        tty_device_path(path, sizeof(path), uart_names[i]);
+        if (stat(path, &status) != 0 || !S_ISCHR(status.st_mode)) {
+            fail("device", "%s missing: %s", path, strerror(errno));
+            continue;
+        }
+        printf("RK4D_DEVICE %s %s ok\n", path, UART0_PATH);
+    }
 }
 
 /* Production-kernel negative: the rk3576-test feature is off there, so the
@@ -214,7 +264,7 @@ static void check_bridge(void)
         fail("bridge", "clk list read failed");
         return;
     }
-    if (strcmp(buffer, "names=uart2,uart2-pclk,sdmmc0,sdmmc0-hclk") != 0) {
+    if (strcmp(buffer, CLK_LIST) != 0) {
         fail("bridge", "unexpected clk list response: %s", buffer);
         return;
     }
@@ -228,36 +278,55 @@ static void check_bridge(void)
         return;
     }
 
-    printf("RK4D_BRIDGE version=1 soc=rk3576 "
-           "names=uart2,uart2-pclk,sdmmc0,sdmmc0-hclk ok\n");
+    printf("RK4D_BRIDGE version=1 soc=rk3576 %s ok\n", CLK_LIST);
+}
+
+/* `clk get <name>` decoded to a rate, or -1 with the raw answer left in buffer. */
+static int bridge_clock_hz(const char *clock, unsigned long long *hz,
+                           char *buffer, size_t capacity)
+{
+    char command[64];
+    char prefix[96];
+    char *end = NULL;
+    size_t prefix_len;
+
+    snprintf(command, sizeof(command), "clk get %s", clock);
+    if (bridge_command(command, buffer, capacity) < 0) {
+        snprintf(buffer, capacity, "bridge access failed: %s", strerror(errno));
+        return -1;
+    }
+    snprintf(prefix, sizeof(prefix), "OK clk_get name=%s hz=", clock);
+    prefix_len = strlen(prefix);
+    if (strncmp(buffer, prefix, prefix_len) != 0) {
+        return -1;
+    }
+    errno = 0;
+    *hz = strtoull(buffer + prefix_len, &end, 10);
+    if (errno != 0 || end == buffer + prefix_len || *end != '\0') {
+        return -1;
+    }
+    return 0;
 }
 
 static void check_clk(unsigned long long expect_hz)
 {
     char buffer[BRIDGE_BUFFER];
-    const char *prefix = "OK clk_get name=uart2 hz=";
+    char clock[UART_PATH_MAX];
     unsigned long long actual_hz;
-    char *end = NULL;
+    int i;
 
-    if (bridge_command("clk get uart2", buffer, sizeof(buffer)) < 0) {
-        fail("clk", "clk get uart2 failed");
-        return;
+    for (i = 0; i < uart_count; i++) {
+        tty_clock_name(clock, sizeof(clock), uart_names[i]);
+        if (bridge_clock_hz(clock, &actual_hz, buffer, sizeof(buffer)) != 0) {
+            fail("clk", "clk get %s: %s", clock, buffer);
+            continue;
+        }
+        if (actual_hz != expect_hz) {
+            fail("clk", "%s=%llu expected=%llu", clock, actual_hz, expect_hz);
+            continue;
+        }
+        printf("RK4D_CLK name=%s hz=%llu ok\n", clock, actual_hz);
     }
-    if (strncmp(buffer, prefix, strlen(prefix)) != 0) {
-        fail("clk", "unexpected clk response: %s", buffer);
-        return;
-    }
-    errno = 0;
-    actual_hz = strtoull(buffer + strlen(prefix), &end, 10);
-    if (errno != 0 || end == buffer + strlen(prefix) || *end != '\0') {
-        fail("clk", "cannot parse clock rate: %s", buffer);
-        return;
-    }
-    if (actual_hz != expect_hz) {
-        fail("clk", "uart2=%llu expected=%llu", actual_hz, expect_hz);
-        return;
-    }
-    printf("RK4D_CLK name=uart2 hz=%llu ok\n", actual_hz);
 }
 
 static int parse_hex_ulong(const char *text, unsigned long *value)
@@ -444,11 +513,13 @@ static void check_cru(void)
 
     if (expect_bridge("cru_unsupported", "clk get uart2-pclk",
                       "ERR EINVAL unsupported clock", "uart2-pclk") != 0 ||
+        expect_bridge("cru_unsupported", "clk get uart5",
+                      "ERR EPERM clock not whitelisted", "uart5") != 0 ||
         expect_bridge("cru_unsupported", "reset state 9999",
                       "ERR EINVAL unsupported reset", "unknown reset") != 0) {
         return;
     }
-    printf("RK4D_CRU_UNSUPPORTED_OK clk=uart2-pclk reset=9999\n");
+    printf("RK4D_CRU_UNSUPPORTED_OK clk=uart2-pclk,uart5 reset=9999\n");
 
     printf("RK4D_CRU_SLICE_OK\n");
 }
@@ -1203,8 +1274,8 @@ static int run_loopback(int fd, const char *upper_name, const char *fail_name,
         return -1;
     }
 
-    printf("RK4D_UART_%s bytes=%zu baud=%lu ok\n",
-           upper_name, length, baud_number(speed));
+    printf("RK4D_UART_%s tty=%s bytes=%zu baud=%lu ok\n",
+           upper_name, current_uart, length, baud_number(speed));
     return 0;
 }
 
@@ -1245,8 +1316,8 @@ static void run_loopback_repeat(int fd)
         }
     }
 
-    printf("RK4D_UART_LOOPBACK_REPEAT rounds=%d bytes=%zu baud=115200 ok\n",
-           LOOPBACK_REPEAT_ROUNDS, sizeof(pattern));
+    printf("RK4D_UART_LOOPBACK_REPEAT tty=%s rounds=%d bytes=%zu baud=115200 ok\n",
+           current_uart, LOOPBACK_REPEAT_ROUNDS, sizeof(pattern));
 }
 
 static void run_loopback_bauds(int fd)
@@ -1278,8 +1349,8 @@ static void run_loopback_bauds(int fd)
         if (apply_raw_speed(fd, rates[rate]) != 0) {
 #ifdef B1500000
             if (rates[rate] == B1500000) {
-                printf("RK4D_UART_LOOPBACK_BAUD baud=1500000 skipped: %s\n",
-                       strerror(errno));
+                printf("RK4D_UART_LOOPBACK_BAUD tty=%s baud=1500000 skipped: %s\n",
+                       current_uart, strerror(errno));
                 continue;
             }
 #endif
@@ -1307,8 +1378,8 @@ static void run_loopback_bauds(int fd)
             continue;
         }
 
-        printf("RK4D_UART_LOOPBACK_BAUD bytes=%zu baud=%lu ok\n",
-               sizeof(pattern), baud_number(rates[rate]));
+        printf("RK4D_UART_LOOPBACK_BAUD tty=%s bytes=%zu baud=%lu ok\n",
+               current_uart, sizeof(pattern), baud_number(rates[rate]));
     }
 }
 
@@ -1342,7 +1413,8 @@ static void run_termios_readback(int fd)
         return;
     }
 
-    printf("RK4D_UART_TERMIOS cs8=1 parity=0 stop=1 speed=115200 ok\n");
+    printf("RK4D_UART_TERMIOS tty=%s cs8=1 parity=0 stop=1 speed=115200 ok\n",
+           current_uart);
 }
 
 static unsigned long long monotonic_us(void)
@@ -1354,13 +1426,16 @@ static unsigned long long monotonic_us(void)
            (unsigned long long)ts.tv_nsec / 1000ULL;
 }
 
-/* Cumulative ttyS2 top-half IRQ counters via the bridge (no GICD access). */
-static int bridge_uart_irq_counts(unsigned long long *handled,
+/* Cumulative top-half IRQ counters of one tty via the bridge (no GICD access). */
+static int bridge_uart_irq_counts(const char *tty,
+                                  unsigned long long *handled,
                                   unsigned long long *spurious)
 {
     char buffer[BRIDGE_BUFFER];
+    char command[64];
 
-    if (bridge_command("uart irq-count ttyS2", buffer, sizeof(buffer)) < 0) {
+    snprintf(command, sizeof(command), "uart irq-count %s", tty);
+    if (bridge_command(command, buffer, sizeof(buffer)) < 0) {
         return -1;
     }
     if (strncmp(buffer, "OK uart_irq_count ", 18) != 0) {
@@ -1373,8 +1448,8 @@ static int bridge_uart_irq_counts(unsigned long long *handled,
     return 0;
 }
 
-/* Full-duplex loopback throughput at 1.5 Mbaud: write and read the same
- * ttyS2 simultaneously (TX-RX shorted on the header), so the link carries
+/* Full-duplex loopback throughput at 1.5 Mbaud: write and read the same port
+ * simultaneously (TX-RX shorted on the header), so the link carries
  * THROUGHPUT_TOTAL bytes in each direction at the same time. */
 static void run_uart_throughput(int fd)
 {
@@ -1393,11 +1468,13 @@ static void run_uart_throughput(int fd)
 
 #ifdef B1500000
     if (apply_raw_speed(fd, B1500000) != 0) {
-        printf("RK4D_UART_THROUGHPUT baud=1500000 skipped: %s\n", strerror(errno));
+        printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 skipped: %s\n",
+               current_uart, strerror(errno));
         return;
     }
 #else
-    printf("RK4D_UART_THROUGHPUT baud=1500000 skipped: unsupported speed\n");
+    printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 skipped: unsupported speed\n",
+           current_uart);
     return;
 #endif
 
@@ -1405,7 +1482,7 @@ static void run_uart_throughput(int fd)
         payload[i] = (unsigned char)(i * 31 + 7);
     }
 
-    irq_base_ok = (bridge_uart_irq_counts(&irq0, &sp0) == 0);
+    irq_base_ok = (bridge_uart_irq_counts(current_uart, &irq0, &sp0) == 0);
     tcflush(fd, TCIOFLUSH);
     start_us = monotonic_us();
 
@@ -1475,12 +1552,12 @@ static void run_uart_throughput(int fd)
 
     tx_bps = (unsigned long long)tx * 1000000ULL / elapsed_us;
     rx_bps = (unsigned long long)rx * 1000000ULL / elapsed_us;
-    printf("RK4D_UART_THROUGHPUT baud=1500000 bytes=%d elapsed_us=%llu "
+    printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 bytes=%d elapsed_us=%llu "
            "tx_kBps=%llu rx_kBps=%llu samples=1\n",
-           THROUGHPUT_TOTAL, elapsed_us, tx_bps / 1000, rx_bps / 1000);
-    printf("RK4D_UART_TP_STATS wr_calls=%lu wr_again=%lu rd_calls=%lu "
+           current_uart, THROUGHPUT_TOTAL, elapsed_us, tx_bps / 1000, rx_bps / 1000);
+    printf("RK4D_UART_TP_STATS tty=%s wr_calls=%lu wr_again=%lu rd_calls=%lu "
            "rd_again=%lu poll_calls=%lu\n",
-           wr_calls, wr_again, rd_calls, rd_again, poll_calls);
+           current_uart, wr_calls, wr_again, rd_calls, rd_again, poll_calls);
 
     if (tx_bps < THROUGHPUT_MIN_BPS || rx_bps < THROUGHPUT_MIN_BPS) {
         fail("uart_throughput",
@@ -1494,12 +1571,12 @@ static void run_uart_throughput(int fd)
              tx_bps, rx_bps, THROUGHPUT_MAX_BPS);
         return;
     }
-    printf("RK4D_UART_OK\n");
+    printf("RK4D_UART_OK tty=%s\n", current_uart);
 
-    /* P1-6: the payload must have been carried by real ttyS2 interrupts.
-     * Zero means the polled path did all the work (or the bridge is gone);
-     * a storm means rearm/trigger handling is broken. */
-    if (!irq_base_ok || bridge_uart_irq_counts(&irq1, &sp1) != 0 ||
+    /* P1-6: the payload must have been carried by real interrupts on this
+     * port. Zero means the polled path did all the work (or the bridge is
+     * gone); a storm means rearm/trigger handling is broken. */
+    if (!irq_base_ok || bridge_uart_irq_counts(current_uart, &irq1, &sp1) != 0 ||
         irq1 < irq0) {
         fail("uart_irq", "bridge uart irq-count unavailable");
     } else if (irq1 == irq0) {
@@ -1508,26 +1585,52 @@ static void run_uart_throughput(int fd)
         fail("uart_irq", "storm: delta=%llu for %d bytes",
              irq1 - irq0, THROUGHPUT_TOTAL);
     } else {
-        printf("RK4D_UART_IRQ_OK delta=%llu bytes=%d spurious=%llu\n",
-               irq1 - irq0, THROUGHPUT_TOTAL, sp1 - sp0);
+        printf("RK4D_UART_IRQ_OK tty=%s delta=%llu bytes=%d spurious=%llu\n",
+               current_uart, irq1 - irq0, THROUGHPUT_TOTAL, sp1 - sp0);
     }
 }
 
-static void check_uart_loopback_internal(void)
+/* The driver only registers a port once its baud clock resolves to 24 MHz, so
+ * a readable rate here is the CRU-side evidence for this specific tty. */
+static void check_uart_clock(const char *tty)
 {
-    if (expect_bridge("uart_loopbk_internal", "uart loopback-internal ttyS2",
-                      "OK uart_loopback_internal tty=ttyS2 sent=32 received=32 mismatches=0",
+    char buffer[BRIDGE_BUFFER];
+    char clock[UART_PATH_MAX];
+    unsigned long long hz;
+
+    tty_clock_name(clock, sizeof(clock), tty);
+    if (bridge_clock_hz(clock, &hz, buffer, sizeof(buffer)) != 0) {
+        fail("uart_clk", "%s (%s): %s", clock, tty, buffer);
+        return;
+    }
+    if (hz != DEFAULT_EXPECT_HZ) {
+        fail("uart_clk", "%s hz=%llu expected=%llu", clock, hz, DEFAULT_EXPECT_HZ);
+        return;
+    }
+    printf("RK4D_UART_CLK tty=%s clk=%s hz=%llu ok\n", tty, clock, hz);
+}
+
+static void check_uart_loopback_internal(const char *tty)
+{
+    char command[64];
+    char expected[128];
+
+    snprintf(command, sizeof(command), "uart loopback-internal %s", tty);
+    snprintf(expected, sizeof(expected),
+             "OK uart_loopback_internal tty=%s sent=32 received=32 mismatches=0", tty);
+    if (expect_bridge("uart_loopbk_internal", command, expected,
                       "internal loopback") != 0) {
         return;
     }
-    printf("RK4D_UART_LOOPBK_OK tty=ttyS2 sent=32 received=32 mismatches=0\n");
+    printf("RK4D_UART_LOOPBK_OK tty=%s sent=32 received=32 mismatches=0\n", tty);
 }
 
-static void check_uart_loopback(void)
+static void check_uart_loopback(const char *tty)
 {
     struct termios saved;
     unsigned char binary[32];
     unsigned char extreme[64];
+    char path[UART_PATH_MAX];
     size_t i;
     int fd;
 
@@ -1551,9 +1654,10 @@ static void check_uart_loopback(void)
         }
     }
 
-    fd = open(UART2_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    tty_device_path(path, sizeof(path), tty);
+    fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
-        fail("uart_loopback", "open %s: %s", UART2_PATH, strerror(errno));
+        fail("uart_loopback", "open %s: %s", path, strerror(errno));
         return;
     }
     if (tcgetattr(fd, &saved) != 0) {
@@ -1784,6 +1888,62 @@ static void check_mem(void)
     printf("RK4D_MEM_SLICE_OK\n");
 }
 
+/* Ports the 40-pin header can reach here: the console plus the five UARTs whose
+ * clocks the bridge knows. Probing answers "what is worth wiring" better than
+ * the DTB status, because a port whose clock cannot resolve registers no
+ * device at all. */
+static const char *const header_uarts[] = {
+    "ttyS0", "ttyS2", "ttyS3", "ttyS4", "ttyS7", "ttyS10",
+};
+
+static void list_uarts(void)
+{
+    char path[UART_PATH_MAX];
+    char command[64];
+    char buffer[BRIDGE_BUFFER];
+    struct stat status;
+    size_t i;
+
+    printf("RK4D_UART_LIST");
+    for (i = 0; i < sizeof(header_uarts) / sizeof(header_uarts[0]); i++) {
+        const char *tty = header_uarts[i];
+        const char *state;
+
+        tty_device_path(path, sizeof(path), tty);
+        if (stat(path, &status) != 0 || !S_ISCHR(status.st_mode)) {
+            state = "no-device";
+        } else {
+            snprintf(command, sizeof(command), "uart diag %s", tty);
+            if (bridge_command(command, buffer, sizeof(buffer)) < 0) {
+                state = "no-bridge";
+            } else if (strncmp(buffer, "OK uart_diag", 12) == 0) {
+                state = "ok";
+            } else if (strncmp(buffer, "ERR EPERM", 9) == 0) {
+                state = "console";
+            } else {
+                state = "error";
+            }
+        }
+        printf(" %s=%s", tty, state);
+    }
+    printf("\n");
+}
+
+/* One selected port at a time: current_uart labels every marker and failure in
+ * the section, so a multi-port run stays attributable in the log. */
+static void run_uart_slice(void)
+{
+    int i;
+
+    for (i = 0; i < uart_count; i++) {
+        current_uart = uart_names[i];
+        check_uart_clock(current_uart);
+        check_uart_loopback_internal(current_uart);
+        check_uart_loopback(current_uart);
+    }
+    current_uart = NULL;
+}
+
 static const char *const slice_names[] = {
     "device", "bridge", "clk", "cru", "timer", "gic", "pll", "pmu",
     "sysreg", "mem", "uart",
@@ -1825,8 +1985,7 @@ static void run_slice(const char *name, unsigned long long expect_hz)
     } else if (strcmp(name, "mem") == 0) {
         check_mem();
     } else if (strcmp(name, "uart") == 0) {
-        check_uart_loopback_internal();
-        check_uart_loopback();
+        run_uart_slice();
     }
 }
 
@@ -1836,14 +1995,17 @@ static void usage(const char *program)
             "usage: %s --all [--expect-hz <rate>]\n"
             "       %s --slice <name> [--slice <name>] ... [--expect-hz <rate>]\n"
             "       %s --list\n"
+            "       %s --list-uarts\n"
             "       %s --expect-absent\n"
-            "  --all           run every vertical-slice case\n"
+            "  --all           run every vertical-slice case (uart2 only)\n"
             "  --slice         run only the named slice (repeatable)\n"
+            "  --uart          port for the uart slice, e.g. ttyS4 (repeatable)\n"
             "  --list          print the slice names and exit\n"
-            "  --expect-hz     expected uart2 baud clock (default %llu)\n"
+            "  --list-uarts    probe the header ports and exit\n"
+            "  --expect-hz     expected uart baud clock (default %llu)\n"
             "  --expect-absent production-kernel negative: the test bridge\n"
             "                  node must not exist (no other case runs)\n",
-            program, program, program, program, DEFAULT_EXPECT_HZ);
+            program, program, program, program, program, DEFAULT_EXPECT_HZ);
 }
 
 int main(int argc, char **argv)
@@ -1871,6 +2033,34 @@ int main(int argc, char **argv)
             }
             printf("\n");
             return 0;
+        } else if (strcmp(argv[i], "--list-uarts") == 0) {
+            list_uarts();
+            return 0;
+        } else if (strcmp(argv[i], "--uart") == 0 && i + 1 < argc) {
+            const char *tty = argv[++i];
+            int j;
+
+            if (tty_number(tty) < 0) {
+                usage(argv[0]);
+                return 2;
+            }
+            if (!uart_explicit) {
+                uart_count = 0;
+                uart_explicit = 1;
+            }
+            for (j = 0; j < uart_count; j++) {
+                if (strcmp(uart_names[j], tty) == 0) {
+                    break;
+                }
+            }
+            if (j < uart_count) {
+                continue;
+            }
+            if (uart_count == MAX_UARTS) {
+                usage(argv[0]);
+                return 2;
+            }
+            uart_names[uart_count++] = tty;
         } else if (strcmp(argv[i], "--slice") == 0 && i + 1 < argc) {
             if (!slice_known(argv[i + 1]) || nslices == SLICE_COUNT) {
                 usage(argv[0]);
@@ -1882,7 +2072,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    if (run_all + expect_absent + (nslices > 0) != 1) {
+    if (run_all + expect_absent + (nslices > 0) != 1 || (uart_explicit && !nslices)) {
         usage(argv[0]);
         return 2;
     }
@@ -1911,8 +2101,7 @@ int main(int argc, char **argv)
         check_pmu();
         check_sysreg();
         check_mem();
-        check_uart_loopback_internal();
-        check_uart_loopback();
+        run_uart_slice();
     }
 
     if (failures != 0) {
