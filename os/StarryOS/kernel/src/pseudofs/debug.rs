@@ -302,10 +302,10 @@ fn run_clk_disable(command: &str) -> alloc::string::String {
         Ok(enabled) => enabled,
         Err(err) => return alloc::format!("ERR {err}\n"),
     };
-    if before {
-        if let Err(err) = ax_driver::soc::rk3576_clk_enable(id) {
-            return alloc::format!("ERR {err} restore failed\n");
-        }
+    if before
+        && let Err(err) = ax_driver::soc::rk3576_clk_enable(id)
+    {
+        return alloc::format!("ERR {err} restore failed\n");
     }
     let restored = match ax_driver::soc::rk3576_clk_is_enabled(id) {
         Ok(enabled) => enabled,
@@ -547,9 +547,9 @@ fn run_mem_map() -> alloc::string::String {
         {
             reserved_bytes += region.size;
         }
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "R paddr={:#x} size={:#x} free={} name={}\n",
+            "R paddr={:#x} size={:#x} free={} name={}",
             region.paddr.as_usize(),
             region.size,
             u8::from(free),
