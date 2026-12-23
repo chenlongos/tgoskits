@@ -9,19 +9,19 @@
  *   bridge        read-only debugfs bridge answers the documented commands
  *   clk           every selected baud clock is readable at the expected rate
  *   uart_loopback_internal  kernel-side MCR.LOOP data-path self-test per port
- *   uart_loopback ASCII TX/RX short on the 40-pin header returns the sent bytes
- *   loopback_binary  32-byte 0x00..0x1F pattern
- *   loopback_extreme 64-byte 0x00/0xFF/0x55/0xAA pattern
- *   loopback_repeat  8 rounds of 16 bytes, flushing between rounds
- *   loopback_baud    9600/115200, plus 1500000 when termios supports it
+ *   uart_echo        framed host echo over the selected header UART
+ *   echo_binary      32-byte 0x00..0x1F pattern
+ *   echo_extreme     64-byte 0x00/0xFF/0x55/0xAA pattern
+ *   echo_repeat      8 rounds of 16 bytes
+ *   echo_baud        9600/115200/1500000 with in-band host baud handshake
  *   termios_readback CS8, no parity, 1 stop bit, speed readback
  *   gic           GICv2 info, Timer SPI 45 count, read-only affinity, SGI 15 IPI
  *   pll           read-only PLL rate/mode/lock decode for all seven RK3576 PLLs
  *   pmu           read-only status of all nineteen RK3576 power domains
- *   uart_throughput  1.5 Mbaud full-duplex loopback throughput, >= 80 % of
- *                    the theoretical 150000 B/s (8N1)
- *   uart_irq      per-tty top-half IRQ count delta around the throughput run:
- *                 > 0 and no storm (at least 8 payload bytes per IRQ)
+ *   uart_throughput  1.5 Mbaud unidirectional host-echo throughput, >= 80 % of
+ *                    the theoretical 150000 B/s (8N1), checked per direction
+ *   uart_irq          per-tty top-half IRQ count delta around each throughput
+ *                     direction: > 0 and no storm (at least 8 payload bytes/IRQ)
  *   mem           /proc/meminfo MemTotal above the 6 GiB board floor, the
  *                 read-only bridge `mem map` coverage vs MemTotal, a 32 MiB
  *                 anonymous mmap pattern write/read stress (bandwidth is
@@ -33,8 +33,8 @@
  *   RK4D_GIC_OK / RK4D_GIC_IPI_OK / RK4D_GIC_SLICE_OK
  *   RK4D_PLL_INFO_OK / RK4D_PLL_GET_OK / RK4D_PLL_LOCK_OK / RK4D_PLL_SLICE_OK
  *   RK4D_PMU_LIST_OK / RK4D_PMU_STATUS_OK / RK4D_PMU_REJECT_OK / RK4D_PMU_OK
- *   RK4D_UART_CLK / RK4D_UART_LOOPBK_OK / RK4D_UART_THROUGHPUT /
- *   RK4D_UART_IRQ_OK / RK4D_UART_OK (each carries tty=)
+ *   RK4D_UART_CLK / RK4D_UART_LOOPBK_OK / RK4D_UART_ECHO* /
+ *   RK4D_UART_THROUGHPUT / RK4D_UART_IRQ_OK / RK4D_UART_OK (each carries tty=)
  *   RK4D_UART_LIST <tty>=ok|console|no-device|no-bridge|error ...
  *   RK4D_MEM_INFO_OK / RK4D_MEM_MAP_OK / RK4D_MEM_STRESS_OK /
  *   RK4D_MEM_PATTERN_OK / RK4D_MEM_DMA_OK / RK4D_MEM_SLICE_OK
@@ -66,11 +66,18 @@
 #define CLK_LIST                                                        \
     "names=uart2,uart2-pclk,uart3,uart3-pclk,uart4,uart4-pclk,"         \
     "uart7,uart7-pclk,uart10,uart10-pclk,sdmmc0,sdmmc0-hclk"
-#define LOOPBACK_TEXT "RK4D-LOOP"
-#define LOOPBACK_LEN (sizeof(LOOPBACK_TEXT) - 1)
-#define LOOPBACK_TIMEOUT_MS 1000
-#define LOOPBACK_EXTRA_GUARD_MS 20
-#define LOOPBACK_REPEAT_ROUNDS 8
+#define ECHO_TEXT "RK4D-ECHO"
+#define ECHO_TEXT_LEN 9
+#define ECHO_FRAME_TIMEOUT_MS 1000
+#define ECHO_SYNC_TIMEOUT_MS 5000
+#define ECHO_SYNC_RETRY_MS 100
+#define ECHO_REPEAT_ROUNDS 8
+#define ECHO_MAGIC0 0xA5
+#define ECHO_MAGIC1 0x5A
+#define ECHO_PROTOCOL_VERSION 2
+#define ECHO_DATA_MAX 64
+#define ECHO_FRAME_MAX_PAYLOAD (ECHO_DATA_MAX + 2)
+#define ECHO_FRAME_MAX_BYTES (6 + ECHO_FRAME_MAX_PAYLOAD + 2)
 #define DEFAULT_EXPECT_HZ 24000000ULL
 #define BRIDGE_BUFFER 256
 #define THROUGHPUT_TOTAL 65536
@@ -81,11 +88,11 @@
  * on this single-core build. Root cause (measured on board): every 64-byte
  * TX FIFO burst ends with one THRE interrupt round trip, and the IRQ-wake
  * plus scheduling latency of the task-mode serial worker costs ~66 us per
- * burst, capping sustained loopback at ~129 kB/s (86%) after the driver
- * burst-size and worker-budget fixes. 120000 B/s keeps a clear margin above
- * the pre-fix 107 kB/s so a regression to 16-byte bursts still fails. */
+ * burst, capping sustained host-echo traffic at ~129 kB/s (86%) after the
+ * driver burst-size and worker-budget fixes. 120000 B/s keeps a clear margin
+ * above the pre-fix 107 kB/s so a regression to 16-byte bursts still fails. */
 #define THROUGHPUT_MIN_BPS 120000ULL
-/* A loopback can never beat the wire: samples above the line rate mean the
+/* Echo traffic can never beat the wire: samples above the line rate mean the
  * timing or the unit conversion is broken, or bytes were counted twice. */
 #define THROUGHPUT_MAX_BPS 150000ULL
 #define MEMINFO_PATH "/proc/meminfo"
@@ -116,7 +123,7 @@ static int failures;
 static const char *uart_names[MAX_UARTS] = { "ttyS2" };
 static int uart_count = 1;
 static int uart_explicit;
-/* Set while one port's loopback cases run, so every marker and failure line
+/* Set while one port's echo cases run, so every marker and failure line
  * says which tty it belongs to without threading it through each helper. */
 static const char *current_uart;
 
@@ -134,6 +141,30 @@ static void fail(const char *case_name, const char *format, ...)
     }
     putchar('\n');
 }
+
+enum echo_frame_type {
+    ECHO_TYPE_HELLO = 1,
+    ECHO_TYPE_DATA = 2,
+    ECHO_TYPE_SWITCH = 3,
+    ECHO_TYPE_STREAM_START = 4,
+    ECHO_TYPE_STREAM_END = 5,
+    ECHO_TYPE_DONE = 6,
+    ECHO_TYPE_ABORT = 7,
+    ECHO_TYPE_STREAM_GO = 8,
+};
+
+enum echo_stream_direction {
+    ECHO_STREAM_DIR_BOARD_TX = 1,
+    ECHO_STREAM_DIR_HOST_TX = 2,
+};
+
+enum echo_case_id {
+    ECHO_CASE_TEXT = 1,
+    ECHO_CASE_BINARY = 2,
+    ECHO_CASE_EXTREME = 3,
+    ECHO_CASE_REPEAT = 4,
+    ECHO_CASE_BAUD = 5,
+};
 
 static int tty_number(const char *tty)
 {
@@ -1165,50 +1196,6 @@ static int write_all(int fd, const unsigned char *buffer, size_t length)
     return 0;
 }
 
-static int read_exact(int fd, unsigned char *buffer, size_t length, int timeout_ms)
-{
-    size_t got = 0;
-    struct pollfd poll_fd;
-
-    poll_fd.fd = fd;
-    poll_fd.events = POLLIN;
-    poll_fd.revents = 0;
-
-    while (got < length) {
-        int ready = poll(&poll_fd, 1, timeout_ms);
-
-        if (ready < 0 && errno == EINTR) {
-            continue;
-        }
-        if (ready <= 0) {
-            return -1;
-        }
-        ssize_t count = read(fd, buffer + got, length - got);
-        if (count < 0 && (errno == EINTR || errno == EAGAIN)) {
-            continue;
-        }
-        if (count <= 0) {
-            return -1;
-        }
-        got += (size_t)count;
-    }
-    return 0;
-}
-
-static int has_extra_bytes(int fd)
-{
-    struct pollfd poll_fd;
-    unsigned char byte;
-
-    poll_fd.fd = fd;
-    poll_fd.events = POLLIN;
-    poll_fd.revents = 0;
-    if (poll(&poll_fd, 1, LOOPBACK_EXTRA_GUARD_MS) <= 0) {
-        return 0;
-    }
-    return read(fd, &byte, 1) > 0 ? 1 : 0;
-}
-
 static int apply_raw_speed(int fd, speed_t speed)
 {
     struct termios raw;
@@ -1238,148 +1225,6 @@ static unsigned long baud_number(speed_t speed)
 #endif
     default:
         return 0;
-    }
-}
-
-static int run_loopback(int fd, const char *upper_name, const char *fail_name,
-                        speed_t speed, const unsigned char *pattern, size_t length)
-{
-    unsigned char received[128];
-
-    if (length > sizeof(received)) {
-        fail(fail_name, "internal pattern too large");
-        return -1;
-    }
-    if (apply_raw_speed(fd, speed) != 0) {
-        fail(fail_name, "tcsetattr %lu: %s", baud_number(speed), strerror(errno));
-        return -1;
-    }
-
-    tcflush(fd, TCIOFLUSH);
-    if (write_all(fd, pattern, length) != 0) {
-        fail(fail_name, "write: %s", strerror(errno));
-        return -1;
-    }
-    if (read_exact(fd, received, length, LOOPBACK_TIMEOUT_MS) != 0) {
-        fail(fail_name, "no complete %zu-byte loopback within %d ms",
-             length, LOOPBACK_TIMEOUT_MS);
-        return -1;
-    }
-    if (memcmp(received, pattern, length) != 0) {
-        fail(fail_name, "payload mismatch");
-        return -1;
-    }
-    if (has_extra_bytes(fd)) {
-        fail(fail_name, "unexpected extra bytes after %zu-byte payload", length);
-        return -1;
-    }
-
-    printf("RK4D_UART_%s tty=%s bytes=%zu baud=%lu ok\n",
-           upper_name, current_uart, length, baud_number(speed));
-    return 0;
-}
-
-static void run_loopback_repeat(int fd)
-{
-    unsigned char pattern[16];
-    unsigned char received[sizeof(pattern)];
-    int round;
-
-    if (apply_raw_speed(fd, B115200) != 0) {
-        fail("loopback_repeat", "tcsetattr 115200: %s", strerror(errno));
-        return;
-    }
-
-    for (round = 0; round < LOOPBACK_REPEAT_ROUNDS; round++) {
-        size_t i;
-
-        for (i = 0; i < sizeof(pattern); i++) {
-            pattern[i] = (unsigned char)(round * (int)sizeof(pattern) + (int)i);
-        }
-        tcflush(fd, TCIOFLUSH);
-        if (write_all(fd, pattern, sizeof(pattern)) != 0) {
-            fail("loopback_repeat", "round %d write: %s", round, strerror(errno));
-            return;
-        }
-        if (read_exact(fd, received, sizeof(received), LOOPBACK_TIMEOUT_MS) != 0) {
-            fail("loopback_repeat", "round %d: no complete loopback within %d ms",
-                 round, LOOPBACK_TIMEOUT_MS);
-            return;
-        }
-        if (memcmp(received, pattern, sizeof(pattern)) != 0) {
-            fail("loopback_repeat", "round %d: payload mismatch", round);
-            return;
-        }
-        if (has_extra_bytes(fd)) {
-            fail("loopback_repeat", "round %d: unexpected extra bytes", round);
-            return;
-        }
-    }
-
-    printf("RK4D_UART_LOOPBACK_REPEAT tty=%s rounds=%d bytes=%zu baud=115200 ok\n",
-           current_uart, LOOPBACK_REPEAT_ROUNDS, sizeof(pattern));
-}
-
-static void run_loopback_bauds(int fd)
-{
-    static const speed_t rates[] = {
-        B9600,
-        B115200,
-#ifdef B1500000
-        B1500000,
-#endif
-    };
-    static const char *const fail_names[] = {
-        "loopback_baud_9600",
-        "loopback_baud_115200",
-#ifdef B1500000
-        "loopback_baud_1500000",
-#endif
-    };
-    unsigned char pattern[16];
-    unsigned char received[sizeof(pattern)];
-    size_t i;
-    size_t rate;
-
-    for (i = 0; i < sizeof(pattern); i++) {
-        pattern[i] = (unsigned char)i;
-    }
-
-    for (rate = 0; rate < sizeof(rates) / sizeof(rates[0]); rate++) {
-        if (apply_raw_speed(fd, rates[rate]) != 0) {
-#ifdef B1500000
-            if (rates[rate] == B1500000) {
-                printf("RK4D_UART_LOOPBACK_BAUD tty=%s baud=1500000 skipped: %s\n",
-                       current_uart, strerror(errno));
-                continue;
-            }
-#endif
-            fail(fail_names[rate], "tcsetattr %lu: %s",
-                 baud_number(rates[rate]), strerror(errno));
-            continue;
-        }
-
-        tcflush(fd, TCIOFLUSH);
-        if (write_all(fd, pattern, sizeof(pattern)) != 0) {
-            fail(fail_names[rate], "write: %s", strerror(errno));
-            continue;
-        }
-        if (read_exact(fd, received, sizeof(received), LOOPBACK_TIMEOUT_MS) != 0) {
-            fail(fail_names[rate], "no complete loopback within %d ms",
-                 LOOPBACK_TIMEOUT_MS);
-            continue;
-        }
-        if (memcmp(received, pattern, sizeof(pattern)) != 0) {
-            fail(fail_names[rate], "payload mismatch");
-            continue;
-        }
-        if (has_extra_bytes(fd)) {
-            fail(fail_names[rate], "unexpected extra bytes");
-            continue;
-        }
-
-        printf("RK4D_UART_LOOPBACK_BAUD tty=%s bytes=%zu baud=%lu ok\n",
-               current_uart, sizeof(pattern), baud_number(rates[rate]));
     }
 }
 
@@ -1426,6 +1271,348 @@ static unsigned long long monotonic_us(void)
            (unsigned long long)ts.tv_nsec / 1000ULL;
 }
 
+
+static void echo_put_le32(unsigned char *out, unsigned long value)
+{
+    out[0] = (unsigned char)(value & 0xFFUL);
+    out[1] = (unsigned char)((value >> 8) & 0xFFUL);
+    out[2] = (unsigned char)((value >> 16) & 0xFFUL);
+    out[3] = (unsigned char)((value >> 24) & 0xFFUL);
+}
+
+static unsigned short echo_crc16(const unsigned char *data, size_t length)
+{
+    unsigned short crc = 0xFFFF;
+    size_t i;
+    int bit;
+
+    for (i = 0; i < length; i++) {
+        crc ^= (unsigned short)((unsigned short)data[i] << 8);
+        for (bit = 0; bit < 8; bit++) {
+            if ((crc & 0x8000) != 0) {
+                crc = (unsigned short)((crc << 1) ^ 0x1021);
+            } else {
+                crc = (unsigned short)(crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+
+static int echo_read_byte_deadline(int fd, unsigned char *byte,
+                                   unsigned long long deadline)
+{
+    for (;;) {
+        unsigned long long now = monotonic_us();
+        int timeout_ms;
+        struct pollfd poll_fd;
+        int ready;
+        ssize_t count;
+
+        if (now >= deadline) {
+            return -1;
+        }
+        timeout_ms = (int)((deadline - now + 999ULL) / 1000ULL);
+        poll_fd.fd = fd;
+        poll_fd.events = POLLIN;
+        poll_fd.revents = 0;
+        ready = poll(&poll_fd, 1, timeout_ms);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready <= 0) {
+            return -1;
+        }
+        count = read(fd, byte, 1);
+        if (count == 1) {
+            return 0;
+        }
+        if (count < 0 && (errno == EINTR || errno == EAGAIN)) {
+            continue;
+        }
+        return -1;
+    }
+}
+
+/* Returns 0 on a complete CRC-valid frame, -1 on timeout/io, and -2 when a
+ * magic candidate has an invalid length or CRC. */
+static int echo_read_frame(int fd, unsigned char *raw, size_t *raw_len,
+                           int timeout_ms)
+{
+    unsigned long long deadline =
+        monotonic_us() + (unsigned long long)timeout_ms * 1000ULL;
+    unsigned char byte;
+    size_t got = 0;
+    size_t payload_len;
+    size_t total;
+    unsigned short crc;
+
+    while (got < 2) {
+        if (echo_read_byte_deadline(fd, &byte, deadline) != 0) {
+            return -1;
+        }
+        if (got == 0) {
+            if (byte == ECHO_MAGIC0) {
+                raw[0] = byte;
+                got = 1;
+            }
+        } else if (byte == ECHO_MAGIC1) {
+            raw[1] = byte;
+            got = 2;
+        } else if (byte == ECHO_MAGIC0) {
+            raw[0] = byte;
+            got = 1;
+        } else {
+            got = 0;
+        }
+    }
+
+    while (got < 6) {
+        if (echo_read_byte_deadline(fd, &byte, deadline) != 0) {
+            return -1;
+        }
+        raw[got++] = byte;
+    }
+    payload_len = (size_t)raw[4] | ((size_t)raw[5] << 8);
+    if (payload_len > ECHO_FRAME_MAX_PAYLOAD) {
+        return -2;
+    }
+    total = 6 + payload_len + 2;
+    while (got < total) {
+        if (echo_read_byte_deadline(fd, &byte, deadline) != 0) {
+            return -1;
+        }
+        raw[got++] = byte;
+    }
+    crc = (unsigned short)((unsigned short)raw[total - 2] |
+                           ((unsigned short)raw[total - 1] << 8));
+    if (echo_crc16(raw + 2, 4 + payload_len) != crc) {
+        return -2;
+    }
+    *raw_len = total;
+    return 0;
+}
+
+static int echo_encode_frame(unsigned char *raw, size_t *raw_len,
+                             unsigned char type, unsigned char seq,
+                             const unsigned char *payload, size_t payload_len)
+{
+    unsigned short crc;
+
+    if (payload_len > ECHO_FRAME_MAX_PAYLOAD) {
+        return -1;
+    }
+    raw[0] = ECHO_MAGIC0;
+    raw[1] = ECHO_MAGIC1;
+    raw[2] = type;
+    raw[3] = seq;
+    raw[4] = (unsigned char)(payload_len & 0xFFU);
+    raw[5] = (unsigned char)((payload_len >> 8) & 0xFFU);
+    if (payload_len > 0) {
+        memcpy(raw + 6, payload, payload_len);
+    }
+    crc = echo_crc16(raw + 2, 4 + payload_len);
+    raw[6 + payload_len] = (unsigned char)(crc & 0xFFU);
+    raw[7 + payload_len] = (unsigned char)((crc >> 8) & 0xFFU);
+    *raw_len = 8 + payload_len;
+    return 0;
+}
+
+/* -1 write/read timeout or io, -2 malformed echo, -3 payload/header mismatch. */
+static int echo_exchange(int fd, unsigned char seq, unsigned char type,
+                         const unsigned char *payload, size_t payload_len,
+                         int timeout_ms)
+{
+    unsigned char sent[ECHO_FRAME_MAX_BYTES];
+    unsigned char echoed[ECHO_FRAME_MAX_BYTES];
+    size_t sent_len = 0;
+    size_t echoed_len = 0;
+    int rc;
+
+    if (echo_encode_frame(sent, &sent_len, type, seq, payload, payload_len) != 0) {
+        return -4;
+    }
+    if (write_all(fd, sent, sent_len) != 0) {
+        return -1;
+    }
+    rc = echo_read_frame(fd, echoed, &echoed_len, timeout_ms);
+    if (rc != 0) {
+        return rc;
+    }
+    if (echoed_len != sent_len || memcmp(echoed, sent, sent_len) != 0) {
+        return -3;
+    }
+    return 0;
+}
+
+static int echo_sync_hello(int fd, unsigned char *seq, speed_t speed)
+{
+    unsigned char payload[2 + UART_PATH_MAX + 4];
+    size_t tty_len = strlen(current_uart);
+    size_t payload_len;
+    unsigned long long deadline =
+        monotonic_us() + (unsigned long long)ECHO_SYNC_TIMEOUT_MS * 1000ULL;
+
+    if (tty_len > UART_PATH_MAX) {
+        tty_len = UART_PATH_MAX;
+    }
+    payload[0] = ECHO_PROTOCOL_VERSION;
+    payload[1] = (unsigned char)tty_len;
+    memcpy(payload + 2, current_uart, tty_len);
+    echo_put_le32(payload + 2 + tty_len, (unsigned long)baud_number(speed));
+    payload_len = 2 + tty_len + 4;
+
+    while (monotonic_us() < deadline) {
+        int rc = echo_exchange(fd, *seq, ECHO_TYPE_HELLO, payload, payload_len,
+                               ECHO_SYNC_RETRY_MS);
+        if (rc == 0) {
+            (*seq)++;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int echo_send_data(int fd, unsigned char *seq, unsigned char case_id,
+                          unsigned char arg, const unsigned char *data,
+                          size_t length, const char *fail_name)
+{
+    unsigned char payload[ECHO_FRAME_MAX_PAYLOAD];
+    int rc;
+
+    if (length > ECHO_DATA_MAX) {
+        fail(fail_name, "echo pattern too large");
+        return -1;
+    }
+    payload[0] = case_id;
+    payload[1] = arg;
+    if (length > 0) {
+        memcpy(payload + 2, data, length);
+    }
+    rc = echo_exchange(fd, *seq, ECHO_TYPE_DATA, payload, length + 2,
+                       ECHO_FRAME_TIMEOUT_MS);
+    (*seq)++;
+    if (rc != 0) {
+        if (rc == -1) {
+            fail(fail_name, "no complete host echo within %d ms",
+                 ECHO_FRAME_TIMEOUT_MS);
+        } else if (rc == -2) {
+            fail(fail_name, "malformed echo frame");
+        } else if (rc == -3) {
+            fail(fail_name, "echo payload mismatch");
+        } else {
+            fail(fail_name, "echo exchange failed (%d)", rc);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static int echo_run_baud_case(int fd, unsigned char *seq, unsigned char arg,
+                              unsigned long baud, const char *fail_name)
+{
+    unsigned char pattern[16];
+    size_t i;
+
+    for (i = 0; i < sizeof(pattern); i++) {
+        pattern[i] = (unsigned char)i;
+    }
+    if (echo_send_data(fd, seq, ECHO_CASE_BAUD, arg, pattern, sizeof(pattern),
+                       fail_name) != 0) {
+        return -1;
+    }
+    printf("RK4D_UART_ECHO_BAUD tty=%s bytes=%zu baud=%lu ok\n",
+           current_uart, sizeof(pattern), baud);
+    return 0;
+}
+
+static int echo_check_pattern(int fd, unsigned char *seq,
+                              unsigned char case_id, unsigned char arg,
+                              const unsigned char *pattern, size_t length,
+                              const char *fail_name, const char *marker)
+{
+    if (echo_send_data(fd, seq, case_id, arg, pattern, length, fail_name) != 0) {
+        return -1;
+    }
+    printf("RK4D_UART_%s tty=%s bytes=%zu baud=115200 ok\n",
+           marker, current_uart, length);
+    return 0;
+}
+
+static int echo_run_repeat(int fd, unsigned char *seq)
+{
+    unsigned char pattern[16];
+    size_t i;
+    int round;
+
+    for (round = 0; round < ECHO_REPEAT_ROUNDS; round++) {
+        for (i = 0; i < sizeof(pattern); i++) {
+            pattern[i] = (unsigned char)(round * (int)sizeof(pattern) + (int)i);
+        }
+        if (echo_send_data(fd, seq, ECHO_CASE_REPEAT, (unsigned char)round,
+                           pattern, sizeof(pattern), "uart_echo_repeat") != 0) {
+            return -1;
+        }
+    }
+    printf("RK4D_UART_ECHO_REPEAT tty=%s rounds=%d bytes=%zu baud=115200 ok\n",
+           current_uart, ECHO_REPEAT_ROUNDS, sizeof(pattern));
+    return 0;
+}
+
+static int echo_switch_baud(int fd, unsigned char *seq, speed_t next_speed,
+                            const char *fail_name)
+{
+    unsigned char payload[4];
+    int rc;
+
+    echo_put_le32(payload, (unsigned long)baud_number(next_speed));
+    rc = echo_exchange(fd, *seq, ECHO_TYPE_SWITCH, payload, sizeof(payload),
+                       ECHO_FRAME_TIMEOUT_MS);
+    (*seq)++;
+    if (rc != 0) {
+        fail(fail_name, "baud switch handshake to %lu failed (%d)",
+             baud_number(next_speed), rc);
+        return -1;
+    }
+    if (apply_raw_speed(fd, next_speed) != 0) {
+        fail(fail_name, "tcsetattr %lu: %s",
+             baud_number(next_speed), strerror(errno));
+        return -1;
+    }
+    tcflush(fd, TCIOFLUSH);
+    if (echo_sync_hello(fd, seq, next_speed) != 0) {
+        fail(fail_name, "no host echo after switching to %lu",
+             baud_number(next_speed));
+        return -1;
+    }
+    return 0;
+}
+
+#ifdef B1500000
+static int echo_can_set_speed(int fd, speed_t speed, speed_t restore)
+{
+    if (apply_raw_speed(fd, speed) != 0) {
+        return -1;
+    }
+    if (apply_raw_speed(fd, restore) != 0) {
+        return -1;
+    }
+    tcflush(fd, TCIOFLUSH);
+    return 0;
+}
+#endif
+
+static void echo_finish_session(int fd, unsigned char *seq,
+                                unsigned char type, unsigned char status)
+{
+    unsigned char payload[1];
+
+    payload[0] = status;
+    (void)echo_exchange(fd, *seq, type, payload, sizeof(payload),
+                        ECHO_FRAME_TIMEOUT_MS);
+    (*seq)++;
+}
+
 /* Cumulative top-half IRQ counters of one tty via the bridge (no GICD access). */
 static int bridge_uart_irq_counts(const char *tty,
                                   unsigned long long *handled,
@@ -1448,46 +1635,82 @@ static int bridge_uart_irq_counts(const char *tty,
     return 0;
 }
 
-/* Full-duplex loopback throughput at 1.5 Mbaud: write and read the same port
- * simultaneously (TX-RX shorted on the header), so the link carries
- * THROUGHPUT_TOTAL bytes in each direction at the same time. */
-static void run_uart_throughput(int fd)
+/* 1.5 Mbaud unidirectional host-echo throughput: the board sends 64 KiB in
+ * the tx direction (host only verifies), then the host sends 64 KiB in the rx
+ * direction (board verifies), so each direction is timed without simultaneous
+ * traffic.  This avoids depending on a full-duplex USB-UART adapter while
+ * still exercising both board data paths at line rate. */
+static void check_uart_throughput_irq(const char *direction, int irq_base_ok,
+                                      unsigned long long irq0,
+                                      unsigned long long sp0)
 {
-    static unsigned char payload[THROUGHPUT_TOTAL];
-    unsigned char received[THROUGHPUT_CHUNK];
+    unsigned long long irq1 = 0, sp1 = 0;
+    char fail_name[32];
+
+    snprintf(fail_name, sizeof(fail_name), "uart_irq_%s", direction);
+    if (!irq_base_ok || bridge_uart_irq_counts(current_uart, &irq1, &sp1) != 0 ||
+        irq1 < irq0) {
+        fail(fail_name, "bridge uart irq-count unavailable");
+    } else if (irq1 == irq0) {
+        fail(fail_name, "no IRQ counted for %d bytes", THROUGHPUT_TOTAL);
+    } else if (irq1 - irq0 > THROUGHPUT_TOTAL / UART_IRQ_MAX_PER_BYTE) {
+        fail(fail_name, "storm: delta=%llu for %d bytes", irq1 - irq0,
+             THROUGHPUT_TOTAL);
+    } else {
+        printf("RK4D_UART_IRQ_OK tty=%s direction=%s delta=%llu bytes=%d "
+               "spurious=%llu\n",
+               current_uart, direction, irq1 - irq0, THROUGHPUT_TOTAL, sp1 - sp0);
+    }
+}
+
+static int check_uart_throughput_rate(const char *direction,
+                                      unsigned long long bps)
+{
+    char fail_name[32];
+
+    snprintf(fail_name, sizeof(fail_name), "uart_throughput_%s", direction);
+    if (bps < THROUGHPUT_MIN_BPS) {
+        fail(fail_name, "below 80%% of theoretical: %s=%llu min=%llu B/s",
+             direction, bps, THROUGHPUT_MIN_BPS);
+        return -1;
+    }
+    if (bps > THROUGHPUT_MAX_BPS) {
+        fail(fail_name, "above line rate: %s=%llu max=%llu B/s", direction,
+             bps, THROUGHPUT_MAX_BPS);
+        return -1;
+    }
+    return 0;
+}
+
+static int run_uart_throughput_tx(int fd, unsigned char *seq,
+                                  const unsigned char *payload)
+{
+    unsigned char stream_start[6];
     size_t tx = 0;
-    size_t rx = 0;
     unsigned long long start_us;
     unsigned long long elapsed_us;
-    unsigned long long tx_bps;
-    unsigned long long rx_bps;
-    unsigned long long irq0 = 0, irq1 = 0, sp0 = 0, sp1 = 0;
+    unsigned long long bps;
+    unsigned long long irq0 = 0, sp0 = 0;
     int irq_base_ok;
-    size_t i;
-    unsigned long wr_calls = 0, wr_again = 0, rd_calls = 0, rd_again = 0, poll_calls = 0;
+    unsigned long wr_calls = 0, wr_again = 0;
+    int rc;
 
-#ifdef B1500000
-    if (apply_raw_speed(fd, B1500000) != 0) {
-        printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 skipped: %s\n",
-               current_uart, strerror(errno));
-        return;
-    }
-#else
-    printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 skipped: unsupported speed\n",
-           current_uart);
-    return;
-#endif
-
-    for (i = 0; i < sizeof(payload); i++) {
-        payload[i] = (unsigned char)(i * 31 + 7);
+    echo_put_le32(stream_start, (unsigned long)THROUGHPUT_TOTAL);
+    stream_start[4] = 1;
+    stream_start[5] = ECHO_STREAM_DIR_BOARD_TX;
+    rc = echo_exchange(fd, *seq, ECHO_TYPE_STREAM_START, stream_start,
+                       sizeof(stream_start), ECHO_FRAME_TIMEOUT_MS);
+    (*seq)++;
+    if (rc != 0) {
+        fail("uart_throughput_tx", "host echo stream start failed (%d)", rc);
+        return -1;
     }
 
     irq_base_ok = (bridge_uart_irq_counts(current_uart, &irq0, &sp0) == 0);
     tcflush(fd, TCIOFLUSH);
     start_us = monotonic_us();
 
-    while (rx < sizeof(payload)) {
-        struct pollfd poll_fd;
+    while (tx < THROUGHPUT_TOTAL) {
         size_t chunk;
         ssize_t count;
 
@@ -1495,25 +1718,104 @@ static void run_uart_throughput(int fd)
             (unsigned long long)THROUGHPUT_TIMEOUT_MS * 1000ULL) {
             break;
         }
-
-        if (tx < sizeof(payload)) {
-            chunk = sizeof(payload) - tx;
-            if (chunk > sizeof(received)) {
-                chunk = sizeof(received);
-            }
-            count = write(fd, payload + tx, chunk);
-            wr_calls++;
-            if (count > 0) {
-                tx += (size_t)count;
-            } else if (count < 0 && errno == EAGAIN) {
-                wr_again++;
-            } else if (count < 0 && errno != EINTR) {
-                fail("uart_throughput", "write: %s", strerror(errno));
-                return;
-            }
+        chunk = THROUGHPUT_TOTAL - tx;
+        if (chunk > THROUGHPUT_CHUNK) {
+            chunk = THROUGHPUT_CHUNK;
         }
+        count = write(fd, payload + tx, chunk);
+        wr_calls++;
+        if (count > 0) {
+            tx += (size_t)count;
+        } else if (count < 0 && errno == EAGAIN) {
+            wr_again++;
+        } else if (count < 0 && errno != EINTR) {
+            fail("uart_throughput_tx", "write: %s", strerror(errno));
+            return -1;
+        }
+    }
+    if (tx < THROUGHPUT_TOTAL) {
+        fail("uart_throughput_tx", "incomplete tx=%zu of %d within %d ms", tx,
+             THROUGHPUT_TOTAL, THROUGHPUT_TIMEOUT_MS);
+        return -1;
+    }
 
-        chunk = sizeof(payload) - rx;
+    /* The host only echoes STREAM_END after receiving all 64 KiB, so this
+     * round trip also covers the final line drain and host verification. */
+    rc = echo_exchange(fd, *seq, ECHO_TYPE_STREAM_END, NULL, 0,
+                       THROUGHPUT_TIMEOUT_MS);
+    (*seq)++;
+    if (rc != 0) {
+        fail("uart_throughput_tx", "host echo stream end failed (%d)", rc);
+        return -1;
+    }
+
+    elapsed_us = monotonic_us() - start_us;
+    if (elapsed_us == 0) {
+        fail("uart_throughput_tx", "zero elapsed time");
+        return -1;
+    }
+    bps = (unsigned long long)tx * 1000000ULL / elapsed_us;
+    printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 direction=tx bytes=%d "
+           "elapsed_us=%llu bps=%llu samples=1\n",
+           current_uart, THROUGHPUT_TOTAL, elapsed_us, bps);
+    printf("RK4D_UART_TP_STATS tty=%s direction=tx wr_calls=%lu wr_again=%lu\n",
+           current_uart, wr_calls, wr_again);
+    if (check_uart_throughput_rate("tx", bps) != 0) {
+        return -1;
+    }
+    check_uart_throughput_irq("tx", irq_base_ok, irq0, sp0);
+    return 0;
+}
+
+static int run_uart_throughput_rx(int fd, unsigned char *seq,
+                                  const unsigned char *payload)
+{
+    unsigned char stream_start[6];
+    unsigned char received[THROUGHPUT_CHUNK];
+    size_t rx = 0;
+    size_t i;
+    unsigned long long start_us;
+    unsigned long long elapsed_us;
+    unsigned long long bps;
+    unsigned long long irq0 = 0, sp0 = 0;
+    int irq_base_ok;
+    unsigned long rd_calls = 0, rd_again = 0, poll_calls = 0;
+    int rc;
+
+    echo_put_le32(stream_start, (unsigned long)THROUGHPUT_TOTAL);
+    stream_start[4] = 1;
+    stream_start[5] = ECHO_STREAM_DIR_HOST_TX;
+    rc = echo_exchange(fd, *seq, ECHO_TYPE_STREAM_START, stream_start,
+                       sizeof(stream_start), ECHO_FRAME_TIMEOUT_MS);
+    (*seq)++;
+    if (rc != 0) {
+        fail("uart_throughput_rx", "host echo stream start failed (%d)", rc);
+        return -1;
+    }
+
+    irq_base_ok = (bridge_uart_irq_counts(current_uart, &irq0, &sp0) == 0);
+    tcflush(fd, TCIOFLUSH);
+    /* Start timing before STREAM_GO so the handshake and all host bytes are
+     * inside the measured interval; the small control frame keeps the rate
+     * conservatively below the raw wire rate. */
+    start_us = monotonic_us();
+    rc = echo_exchange(fd, *seq, ECHO_TYPE_STREAM_GO, NULL, 0,
+                       ECHO_FRAME_TIMEOUT_MS);
+    (*seq)++;
+    if (rc != 0) {
+        fail("uart_throughput_rx", "host echo stream go failed (%d)", rc);
+        return -1;
+    }
+
+    while (rx < THROUGHPUT_TOTAL) {
+        size_t chunk;
+        ssize_t count;
+
+        if (monotonic_us() - start_us >
+            (unsigned long long)THROUGHPUT_TIMEOUT_MS * 1000ULL) {
+            break;
+        }
+        chunk = THROUGHPUT_TOTAL - rx;
         if (chunk > sizeof(received)) {
             chunk = sizeof(received);
         }
@@ -1522,17 +1824,29 @@ static void run_uart_throughput(int fd)
         if (count > 0) {
             for (i = 0; i < (size_t)count; i++) {
                 if (received[i] != payload[rx + i]) {
-                    fail("uart_throughput", "payload mismatch at rx=%zu", rx + i);
-                    return;
+                    fail("uart_throughput_rx", "payload mismatch at rx=%zu",
+                         rx + i);
+                    return -1;
                 }
             }
             rx += (size_t)count;
         } else if (count < 0 && errno == EAGAIN) {
             rd_again++;
+            {
+                struct pollfd poll_fd;
+                poll_fd.fd = fd;
+                poll_fd.events = POLLIN;
+                poll_fd.revents = 0;
+                poll_calls++;
+                if (poll(&poll_fd, 1, 20) < 0 && errno != EINTR) {
+                    break;
+                }
+            }
         } else if (count < 0 && errno != EINTR) {
-            fail("uart_throughput", "read: %s", strerror(errno));
-            return;
-        } else {
+            fail("uart_throughput_rx", "read: %s", strerror(errno));
+            return -1;
+        } else if (count == 0) {
+            struct pollfd poll_fd;
             poll_fd.fd = fd;
             poll_fd.events = POLLIN;
             poll_fd.revents = 0;
@@ -1542,52 +1856,51 @@ static void run_uart_throughput(int fd)
             }
         }
     }
-
     elapsed_us = monotonic_us() - start_us;
-    if (rx < sizeof(payload) || elapsed_us == 0) {
-        fail("uart_throughput", "incomplete tx=%zu rx=%zu of %d within %d ms",
-             tx, rx, THROUGHPUT_TOTAL, THROUGHPUT_TIMEOUT_MS);
-        return;
+    if (rx < THROUGHPUT_TOTAL || elapsed_us == 0) {
+        fail("uart_throughput_rx", "incomplete rx=%zu of %d within %d ms", rx,
+             THROUGHPUT_TOTAL, THROUGHPUT_TIMEOUT_MS);
+        return -1;
     }
 
-    tx_bps = (unsigned long long)tx * 1000000ULL / elapsed_us;
-    rx_bps = (unsigned long long)rx * 1000000ULL / elapsed_us;
-    printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 bytes=%d elapsed_us=%llu "
-           "tx_kBps=%llu rx_kBps=%llu samples=1\n",
-           current_uart, THROUGHPUT_TOTAL, elapsed_us, tx_bps / 1000, rx_bps / 1000);
-    printf("RK4D_UART_TP_STATS tty=%s wr_calls=%lu wr_again=%lu rd_calls=%lu "
-           "rd_again=%lu poll_calls=%lu\n",
-           current_uart, wr_calls, wr_again, rd_calls, rd_again, poll_calls);
-
-    if (tx_bps < THROUGHPUT_MIN_BPS || rx_bps < THROUGHPUT_MIN_BPS) {
-        fail("uart_throughput",
-             "below 80%% of theoretical: tx=%llu rx=%llu min=%llu B/s",
-             tx_bps, rx_bps, THROUGHPUT_MIN_BPS);
-        return;
+    rc = echo_exchange(fd, *seq, ECHO_TYPE_STREAM_END, NULL, 0,
+                       ECHO_FRAME_TIMEOUT_MS);
+    (*seq)++;
+    if (rc != 0) {
+        fail("uart_throughput_rx", "host echo stream end failed (%d)", rc);
+        return -1;
     }
-    if (tx_bps > THROUGHPUT_MAX_BPS || rx_bps > THROUGHPUT_MAX_BPS) {
-        fail("uart_throughput",
-             "above line rate: tx=%llu rx=%llu max=%llu B/s",
-             tx_bps, rx_bps, THROUGHPUT_MAX_BPS);
-        return;
+
+    bps = (unsigned long long)rx * 1000000ULL / elapsed_us;
+    printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 direction=rx bytes=%d "
+           "elapsed_us=%llu bps=%llu samples=1\n",
+           current_uart, THROUGHPUT_TOTAL, elapsed_us, bps);
+    printf("RK4D_UART_TP_STATS tty=%s direction=rx rd_calls=%lu rd_again=%lu "
+           "poll_calls=%lu\n",
+           current_uart, rd_calls, rd_again, poll_calls);
+    if (check_uart_throughput_rate("rx", bps) != 0) {
+        return -1;
+    }
+    check_uart_throughput_irq("rx", irq_base_ok, irq0, sp0);
+    return 0;
+}
+
+static int run_uart_throughput(int fd, unsigned char *seq)
+{
+    static unsigned char payload[THROUGHPUT_TOTAL];
+    size_t i;
+
+    for (i = 0; i < sizeof(payload); i++) {
+        payload[i] = (unsigned char)(i * 31 + 7);
+    }
+    if (run_uart_throughput_tx(fd, seq, payload) != 0) {
+        return -1;
+    }
+    if (run_uart_throughput_rx(fd, seq, payload) != 0) {
+        return -1;
     }
     printf("RK4D_UART_OK tty=%s\n", current_uart);
-
-    /* P1-6: the payload must have been carried by real interrupts on this
-     * port. Zero means the polled path did all the work (or the bridge is
-     * gone); a storm means rearm/trigger handling is broken. */
-    if (!irq_base_ok || bridge_uart_irq_counts(current_uart, &irq1, &sp1) != 0 ||
-        irq1 < irq0) {
-        fail("uart_irq", "bridge uart irq-count unavailable");
-    } else if (irq1 == irq0) {
-        fail("uart_irq", "no IRQ counted for %d bytes", THROUGHPUT_TOTAL);
-    } else if (irq1 - irq0 > THROUGHPUT_TOTAL / UART_IRQ_MAX_PER_BYTE) {
-        fail("uart_irq", "storm: delta=%llu for %d bytes",
-             irq1 - irq0, THROUGHPUT_TOTAL);
-    } else {
-        printf("RK4D_UART_IRQ_OK tty=%s delta=%llu bytes=%d spurious=%llu\n",
-               current_uart, irq1 - irq0, THROUGHPUT_TOTAL, sp1 - sp0);
-    }
+    return 0;
 }
 
 /* The driver only registers a port once its baud clock resolves to 24 MHz, so
@@ -1625,11 +1938,12 @@ static void check_uart_loopback_internal(const char *tty)
     printf("RK4D_UART_LOOPBK_OK tty=%s sent=32 received=32 mismatches=0\n", tty);
 }
 
-static void check_uart_loopback(const char *tty)
+static void check_uart_echo(const char *tty)
 {
     struct termios saved;
     unsigned char binary[32];
     unsigned char extreme[64];
+    unsigned char seq = 0;
     char path[UART_PATH_MAX];
     size_t i;
     int fd;
@@ -1657,26 +1971,92 @@ static void check_uart_loopback(const char *tty)
     tty_device_path(path, sizeof(path), tty);
     fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
-        fail("uart_loopback", "open %s: %s", path, strerror(errno));
+        fail("uart_echo", "open %s: %s", path, strerror(errno));
         return;
     }
     if (tcgetattr(fd, &saved) != 0) {
-        fail("uart_loopback", "tcgetattr: %s", strerror(errno));
+        fail("uart_echo", "tcgetattr: %s", strerror(errno));
         close(fd);
         return;
     }
 
-    run_loopback(fd, "LOOPBACK", "uart_loopback", B115200,
-                 (const unsigned char *)LOOPBACK_TEXT, LOOPBACK_LEN);
-    run_loopback(fd, "LOOPBACK_BINARY", "loopback_binary", B115200,
-                 binary, sizeof(binary));
-    run_loopback(fd, "LOOPBACK_EXTREME", "loopback_extreme", B115200,
-                 extreme, sizeof(extreme));
-    run_loopback_repeat(fd);
-    run_loopback_bauds(fd);
-    run_termios_readback(fd);
-    run_uart_throughput(fd);
+    if (apply_raw_speed(fd, B9600) != 0) {
+        fail("uart_echo_sync", "tcsetattr 9600: %s", strerror(errno));
+        goto restore;
+    }
+    tcflush(fd, TCIOFLUSH);
+    if (echo_sync_hello(fd, &seq, B9600) != 0) {
+        fail("uart_echo_sync",
+             "no host echo peer at 9600 on %s (start scripts/rock4d_uart_echo.py)",
+             tty);
+        goto restore;
+    }
 
+    if (echo_run_baud_case(fd, &seq, 0, 9600, "uart_echo_baud_9600") != 0) {
+        goto abort;
+    }
+    if (echo_switch_baud(fd, &seq, B115200, "uart_echo_switch_115200") != 0) {
+        goto abort;
+    }
+    if (echo_check_pattern(fd, &seq, ECHO_CASE_TEXT, 0,
+                           (const unsigned char *)ECHO_TEXT, ECHO_TEXT_LEN,
+                           "uart_echo", "ECHO") != 0) {
+        goto abort;
+    }
+    if (echo_check_pattern(fd, &seq, ECHO_CASE_BINARY, 0,
+                           binary, sizeof(binary),
+                           "uart_echo_binary", "ECHO_BINARY") != 0) {
+        goto abort;
+    }
+    if (echo_check_pattern(fd, &seq, ECHO_CASE_EXTREME, 0,
+                           extreme, sizeof(extreme),
+                           "uart_echo_extreme", "ECHO_EXTREME") != 0) {
+        goto abort;
+    }
+    if (echo_run_repeat(fd, &seq) != 0) {
+        goto abort;
+    }
+    run_termios_readback(fd);
+    if (echo_run_baud_case(fd, &seq, 1, 115200, "uart_echo_baud_115200") != 0) {
+        goto abort;
+    }
+
+#ifdef B1500000
+    if (echo_can_set_speed(fd, B1500000, B115200) != 0) {
+        printf("RK4D_UART_ECHO_BAUD tty=%s baud=1500000 skipped: %s\n",
+               current_uart, strerror(errno));
+        printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 direction=tx skipped: unsupported speed\n",
+               current_uart);
+        printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 direction=rx skipped: unsupported speed\n",
+               current_uart);
+        echo_finish_session(fd, &seq, ECHO_TYPE_DONE, 0);
+        goto restore;
+    }
+    if (echo_switch_baud(fd, &seq, B1500000, "uart_echo_switch_1500000") != 0) {
+        goto abort;
+    }
+    if (echo_run_baud_case(fd, &seq, 2, 1500000, "uart_echo_baud_1500000") != 0) {
+        goto abort;
+    }
+    if (run_uart_throughput(fd, &seq) != 0) {
+        goto abort;
+    }
+#else
+    printf("RK4D_UART_ECHO_BAUD tty=%s baud=1500000 skipped: unsupported speed\n",
+           current_uart);
+    printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 direction=tx skipped: unsupported speed\n",
+           current_uart);
+    printf("RK4D_UART_THROUGHPUT tty=%s baud=1500000 direction=rx skipped: unsupported speed\n",
+           current_uart);
+#endif
+
+    echo_finish_session(fd, &seq, ECHO_TYPE_DONE, 0);
+    goto restore;
+
+abort:
+    echo_finish_session(fd, &seq, ECHO_TYPE_ABORT, 1);
+
+restore:
     tcsetattr(fd, TCSANOW, &saved);
     close(fd);
 }
@@ -1939,7 +2319,7 @@ static void run_uart_slice(void)
         current_uart = uart_names[i];
         check_uart_clock(current_uart);
         check_uart_loopback_internal(current_uart);
-        check_uart_loopback(current_uart);
+        check_uart_echo(current_uart);
     }
     current_uart = NULL;
 }
