@@ -144,6 +144,7 @@ fn run_rockchip_test_command(data: &[u8]) {
         command if command.starts_with("gpio dir ") => run_gpio_dir(command),
         command if command.starts_with("gpio set ") => run_gpio_set(command),
         command if command.starts_with("gpio get ") => run_gpio_get(command),
+        command if command.starts_with("gpio raw ") => run_gpio_raw(command),
         command if command.starts_with("uart loopback-internal ") => {
             run_uart_loopback_internal(command)
         }
@@ -666,6 +667,26 @@ fn run_gpio_get(command: &str) -> alloc::string::String {
     match ax_driver::soc::rk3576_gpio_get_value(arg) {
         Ok((pin, id, value)) => {
             format!("OK gpio_get pin={pin} id={id} value={}\n", u8::from(value))
+        }
+        Err(err) => format!("ERR {err}\n"),
+    }
+}
+
+/// Dump the raw GPIO bank window for one pin, exposing `ext_port` (the
+/// direction-independent pad level) and the debounce filter registers next to
+/// the `dr_*`/`ddr_*` registers the normal commands read.
+#[cfg(feature = "rk3576-test")]
+fn run_gpio_raw(command: &str) -> alloc::string::String {
+    use alloc::format;
+
+    let arg = command_argument(command, "gpio raw ");
+    match ax_driver::soc::rk3576_gpio_raw(arg) {
+        Ok(raw) => {
+            let mut out = format!("OK gpio_raw pin={} id={} bank={}\n", raw.pin, raw.id, raw.bank);
+            for (name, value) in raw.regs {
+                out.push_str(&format!("  {name}=0x{value:08x}\n"));
+            }
+            out
         }
         Err(err) => format!("ERR {err}\n"),
     }
