@@ -142,6 +142,10 @@ impl GpioBank {
 
     /// 读取引脚值
     ///
+    /// Reads the pad level from `ext_port` (PORT_V), the direction-
+    /// independent input sampler used by the Linux driver. The `swport_dr_*`
+    /// halves are a software output latch only and never reflect the pin.
+    ///
     /// # 参数
     ///
     /// * `pin_in_bank` - Bank 内的引脚编号 (0-31)
@@ -150,12 +154,24 @@ impl GpioBank {
         if pin_in_bank >= 32 {
             return Err(PinctrlError::InvalidPinId(pin));
         }
-        let value = read_bit(
+        let value = self.reg().ext_port.get() & (1 << pin_in_bank) != 0;
+        Ok(value)
+    }
+
+    /// Read the software data latch bit (`swport_dr_*`) for one pin.
+    ///
+    /// This is the value the pad is driven with while the pin is an output;
+    /// it never reflects the external pad level (see `read`).
+    pub fn read_latch(&self, pin: PinId) -> PinctrlResult<bool> {
+        let pin_in_bank = pin.pin_in_bank();
+        if pin_in_bank >= 32 {
+            return Err(PinctrlError::InvalidPinId(pin));
+        }
+        Ok(read_bit(
             &self.reg().swport_dr_l,
             &self.reg().swport_dr_h,
             pin_in_bank,
-        );
-        Ok(value)
+        ))
     }
 
     /// 写入引脚值

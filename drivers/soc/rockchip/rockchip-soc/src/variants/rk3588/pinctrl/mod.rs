@@ -64,6 +64,12 @@ impl PinCtrl {
         self.gpio_banks[bank_id].read(pin)
     }
 
+    /// Read the software data latch instead of the pad level; see
+    /// `PinCtrlOp::read_output_latch`.
+    pub fn read_output_latch(&self, pin: PinId) -> PinctrlResult<bool> {
+        self.bank(pin).read_latch(pin)
+    }
+
     /// 写入 GPIO 引脚值
     ///
     /// 引脚必须已配置为 GPIO 输出功能。
@@ -168,6 +174,10 @@ impl PinCtrlOp for PinCtrl {
 
     fn read_gpio(&self, pin: PinId) -> PinctrlResult<bool> {
         self.read_gpio(pin)
+    }
+
+    fn read_output_latch(&self, pin: PinId) -> PinctrlResult<bool> {
+        self.read_output_latch(pin)
     }
 
     fn write_gpio(&self, pin: PinId, value: bool) -> PinctrlResult<()> {

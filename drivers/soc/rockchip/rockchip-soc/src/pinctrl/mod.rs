@@ -65,6 +65,11 @@ pub trait PinCtrlOp {
 
     fn read_gpio(&self, pin: PinId) -> PinctrlResult<bool>;
 
+    /// Read the software data latch (`swport_dr_*`) instead of the pad level.
+    /// Use this to preserve the programmed output value when re-enabling the
+    /// output direction; use `read_gpio` for the logical input level.
+    fn read_output_latch(&self, pin: PinId) -> PinctrlResult<bool>;
+
     /// 写入 GPIO 引脚值
     ///
     /// 引脚必须已配置为 GPIO 输出功能。

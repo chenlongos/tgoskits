@@ -85,6 +85,10 @@ impl PinCtrl {
         self.bank(pin).read(pin)
     }
 
+    pub fn read_output_latch(&self, pin: PinId) -> PinctrlResult<bool> {
+        self.bank(pin).read_latch(pin)
+    }
+
     pub fn write_gpio(&self, pin: PinId, value: bool) -> PinctrlResult<()> {
         self.bank(pin).write(pin, value)
     }
@@ -117,6 +121,10 @@ impl PinCtrlOp for PinCtrl {
 
     fn read_gpio(&self, pin: PinId) -> PinctrlResult<bool> {
         self.read_gpio(pin)
+    }
+
+    fn read_output_latch(&self, pin: PinId) -> PinctrlResult<bool> {
+        self.read_output_latch(pin)
     }
 
     fn write_gpio(&self, pin: PinId, value: bool) -> PinctrlResult<()> {

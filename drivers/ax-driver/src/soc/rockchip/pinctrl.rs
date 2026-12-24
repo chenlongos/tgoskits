@@ -212,7 +212,9 @@ impl RdifPinctrl for RockchipPinCtrl {
                 .set_gpio_direction(pin, GpioDirection::Input)
                 .map_err(|_| RdifPinctrlError::InvalidConfig),
             rdif_pinctrl::PinConfig::OutputEnable(true) => {
-                let value = self.inner.read_gpio(pin).unwrap_or(false);
+                // Preserve the programmed data latch, not the pad: switching
+                // an input to output must not glitch to the sampled level.
+                let value = self.inner.read_output_latch(pin).unwrap_or(false);
                 self.inner
                     .set_gpio_direction(pin, GpioDirection::Output(value))
                     .map_err(|_| RdifPinctrlError::InvalidConfig)
@@ -894,8 +896,11 @@ mod tests {
 
         test.pin.write_gpio(pin98, true).unwrap();
         assert_eq!(gpio_memory[3][0x00], 0xffff_0004);
+        // The array model has no pad feedback: poke ext_port to simulate the
+        // pad following the latch, since every value read samples ext_port.
+        gpio_memory[3][0x70 / 4] |= 0x0000_0004;
         assert!(test.info(pin98).unwrap().value);
-        // The neighbouring whitelisted line in the same half is untouched.
+        // The neighbouring whitelisted line keeps its own (low) pad level.
         assert!(!test.info(pin99).unwrap().value);
 
         // GPIO0-C4 is bit 20 of bank 0, so it lands in the DR_H half alone.
@@ -904,6 +909,7 @@ mod tests {
             .unwrap();
         assert_eq!(gpio_memory[0][0x04 / 4], 0xffff_0010);
         assert_eq!(gpio_memory[0][0x00], 0xffff_0000);
+        gpio_memory[0][0x70 / 4] |= 0x0010_0000;
         assert!(test.info(led).unwrap().value);
 
         // Pin 15 / 16 straddle the l/h boundary without clobbering each other.
@@ -917,14 +923,18 @@ mod tests {
         // DR_H keeps the LED bit4 and gains pin 16's bit0.
         assert_eq!(gpio_memory[0][0x04 / 4], 0xffff_0011);
 
-        // Input direction clears the DDR bit; the level still reads back DR.
+        // Switching back to input clears the DDR bit, and the level follows
+        // ext_port only: the stale DR latch bit must not leak into reads
+        // (the exact board failure this guards against).
+        gpio_memory[3][0x70 / 4] &= !0x0000_0004;
         test.pin
             .set_gpio_direction(pin98, GpioDirection::Input)
             .unwrap();
         assert_eq!(gpio_memory[3][0x08 / 4], 0xffff_0000);
+        assert_eq!(gpio_memory[3][0x00], 0xffff_0004);
         let info = test.info(pin98).unwrap();
         assert!(!info.output);
-        assert!(info.value);
+        assert!(!info.value);
     }
 
     #[test]
