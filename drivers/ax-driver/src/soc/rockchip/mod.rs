@@ -46,8 +46,8 @@ mod pinctrl;
 
 #[cfg(all(feature = "rockchip-soc", feature = "rk3576-test"))]
 pub use pinctrl::{
-    Rk3576GpioInfo, Rk3576GpioSummary, rk3576_gpio_get_value, rk3576_gpio_info, rk3576_gpio_list,
-    rk3576_gpio_set_direction, rk3576_gpio_set_value,
+    Rk3576GpioInfo, Rk3576GpioRaw, Rk3576GpioSummary, rk3576_gpio_get_value, rk3576_gpio_info,
+    rk3576_gpio_list, rk3576_gpio_raw, rk3576_gpio_set_direction, rk3576_gpio_set_value,
 };
 #[cfg(feature = "rockchip-soc")]
 pub use pinctrl::{RockchipFdtPinctrlParser, RockchipPinCtrl};

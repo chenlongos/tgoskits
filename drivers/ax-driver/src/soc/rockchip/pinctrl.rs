@@ -291,10 +291,13 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
                 .map(|phandle| map_phandle_reg(fdt, phandle, "pinctrl rockchip,sys-grf"))
                 .transpose()?;
             #[cfg(feature = "rk3576-test")]
-            plat_dev.register(Rk3576GpioTest::new(
+            if let Some(device) = Rk3576GpioTest::new(
                 "rk3576-gpio-test",
                 PinCtrl::new_rk3576(ioc, sys_grf, &gpio_banks),
-            ));
+                &gpio_banks,
+            ) {
+                plat_dev.register(device);
+            }
             PinCtrl::new_rk3576(ioc, sys_grf, &gpio_banks)
         }
         RockchipPinctrlVariant::Rk3588 => PinCtrl::new(SocType::Rk3588, ioc, &gpio_banks),
@@ -378,18 +381,37 @@ pub struct Rk3576GpioInfo {
     pub value: bool,
 }
 
+/// Raw register window dumped by the `gpio raw` bridge command. Offsets
+/// follow the RK3576 GPIO controller map; `ext_port` (0x70) mirrors the pad
+/// level independently of the direction-controlled `dr_*` data registers.
+#[cfg(any(feature = "rk3576-test", test))]
+const GPIO_RAW_REGS: [(u32, &str); 10] = [
+    (0x00, "dr_l"),
+    (0x04, "dr_h"),
+    (0x08, "ddr_l"),
+    (0x0c, "ddr_h"),
+    (0x38, "debounce_l"),
+    (0x3c, "debounce_h"),
+    (0x40, "dbclk_en_l"),
+    (0x48, "dbclk_con"),
+    (0x70, "ext_port"),
+    (0x78, "ver_id"),
+];
+
 /// Test-only provider exposing whitelisted RK3576 GPIO direction and level
 /// operations through the production `PinCtrlOp` methods.
 #[cfg(any(feature = "rk3576-test", test))]
 pub(crate) struct Rk3576GpioTest {
     name: &'static str,
     pin: PinCtrl,
+    banks: [NonNull<u8>; GPIO_BANK_COUNT],
 }
 
 #[cfg(any(feature = "rk3576-test", test))]
 impl Rk3576GpioTest {
-    pub(crate) fn new(name: &'static str, pin: PinCtrl) -> Self {
-        Self { name, pin }
+    pub(crate) fn new(name: &'static str, pin: PinCtrl, banks: &[NonNull<u8>]) -> Option<Self> {
+        let banks = <[NonNull<u8>; GPIO_BANK_COUNT]>::try_from(banks).ok()?;
+        Some(Self { name, pin, banks })
     }
 
     fn info(&self, pin: RockchipPinId) -> Result<Rk3576GpioInfo, &'static str> {
@@ -431,6 +453,23 @@ impl Rk3576GpioTest {
             return Err("EBUSY pin not in GPIO function");
         }
         Ok(())
+    }
+
+    /// Read-only dump of the whole register window of one bank, used to tell
+    /// a frozen `dr_*` input readback apart from a pad that really holds the
+    /// level (`ext_port` samples the pins directly).
+    fn raw(&self, pin: RockchipPinId) -> Vec<(&'static str, u32)> {
+        let base = self.banks[pin.bank().raw() as usize].as_ptr().cast::<u32>();
+        GPIO_RAW_REGS
+            .iter()
+            .map(|(offset, name)| {
+                // SAFETY: the probe maps every bank with at least 0x200
+                // bytes (`rockchip,gpio-bank` reg), and every offset listed
+                // in `GPIO_RAW_REGS` is a read-safe 32-bit register.
+                let value = unsafe { core::ptr::read_volatile(base.add(*offset as usize / 4)) };
+                (*name, value)
+            })
+            .collect()
     }
 }
 
@@ -548,6 +587,28 @@ pub fn rk3576_gpio_get_value(
 ) -> Result<(alloc::string::String, u32, bool), &'static str> {
     let info = rk3576_gpio_info(arg)?;
     Ok((info.pin, info.id, info.value))
+}
+
+/// Raw bank register dump reported by the `gpio raw` command; any valid pin
+/// may be read because the window is per bank and read-only.
+#[cfg(feature = "rk3576-test")]
+pub struct Rk3576GpioRaw {
+    pub pin: alloc::string::String,
+    pub id: u32,
+    pub bank: u32,
+    pub regs: Vec<(&'static str, u32)>,
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_gpio_raw(arg: &str) -> Result<Rk3576GpioRaw, &'static str> {
+    let pin = parse_gpio_pin(arg).ok_or("EINVAL invalid pin")?;
+    let regs = with_gpio_test(|test| test.raw(pin))?;
+    Ok(Rk3576GpioRaw {
+        pin: format!("{pin}"),
+        id: pin.raw(),
+        bank: pin.bank().raw(),
+        regs,
+    })
 }
 
 #[cfg(test)]
@@ -748,7 +809,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(ioc_memory[0x4044 / 4], 0xf000_0000);
-        assert_eq!(gpio_memory[2][0x00 / 4], 0xffff_0080);
+        assert_eq!(gpio_memory[2][0x00], 0xffff_0080);
         assert_eq!(gpio_memory[2][0x08 / 4], 0xffff_0080);
     }
 
@@ -776,7 +837,9 @@ mod tests {
         let test = Rk3576GpioTest::new(
             "rk3576-gpio-test",
             PinCtrl::new_rk3576(mmio(&mut ioc_memory), None, &gpio_banks),
-        );
+            &gpio_banks,
+        )
+        .unwrap();
         let pin98 = RockchipPinId::new(98).unwrap();
 
         assert_eq!(
@@ -813,7 +876,9 @@ mod tests {
         let test = Rk3576GpioTest::new(
             "rk3576-gpio-test",
             PinCtrl::new_rk3576(mmio(&mut ioc_memory), None, &gpio_banks),
-        );
+            &gpio_banks,
+        )
+        .unwrap();
         let pin98 = RockchipPinId::new(98).unwrap();
         let pin99 = RockchipPinId::new(99).unwrap();
         let led = RockchipPinId::new(20).unwrap();
@@ -823,12 +888,12 @@ mod tests {
             .unwrap();
         // GPIO3 is bank 3: DDR_L bit2 marks output, DR_L stays low.
         assert_eq!(gpio_memory[3][0x08 / 4], 0xffff_0004);
-        assert_eq!(gpio_memory[3][0x00 / 4], 0xffff_0000);
+        assert_eq!(gpio_memory[3][0x00], 0xffff_0000);
         assert!(test.info(pin98).unwrap().output);
         assert!(!test.info(pin98).unwrap().value);
 
         test.pin.write_gpio(pin98, true).unwrap();
-        assert_eq!(gpio_memory[3][0x00 / 4], 0xffff_0004);
+        assert_eq!(gpio_memory[3][0x00], 0xffff_0004);
         assert!(test.info(pin98).unwrap().value);
         // The neighbouring whitelisted line in the same half is untouched.
         assert!(!test.info(pin99).unwrap().value);
@@ -838,7 +903,7 @@ mod tests {
             .set_gpio_direction(led, GpioDirection::Output(true))
             .unwrap();
         assert_eq!(gpio_memory[0][0x04 / 4], 0xffff_0010);
-        assert_eq!(gpio_memory[0][0x00 / 4], 0xffff_0000);
+        assert_eq!(gpio_memory[0][0x00], 0xffff_0000);
         assert!(test.info(led).unwrap().value);
 
         // Pin 15 / 16 straddle the l/h boundary without clobbering each other.
@@ -848,7 +913,7 @@ mod tests {
         test.pin
             .set_gpio_direction(RockchipPinId::new(16).unwrap(), GpioDirection::Output(true))
             .unwrap();
-        assert_eq!(gpio_memory[0][0x00 / 4], 0xffff_8000);
+        assert_eq!(gpio_memory[0][0x00], 0xffff_8000);
         // DR_H keeps the LED bit4 and gains pin 16's bit0.
         assert_eq!(gpio_memory[0][0x04 / 4], 0xffff_0011);
 
@@ -860,5 +925,45 @@ mod tests {
         let info = test.info(pin98).unwrap();
         assert!(!info.output);
         assert!(info.value);
+    }
+
+    #[test]
+    fn gpio_test_raw_dumps_bank_window() {
+        let mut ioc_memory = vec![0_u32; (0xb398 + 4) / 4];
+        let mut gpio_memory: Vec<Vec<u32>> = (0..5).map(|_| vec![0_u32; 0x200 / 4]).collect();
+        let gpio_banks = gpio_memory
+            .iter_mut()
+            .map(|bank| mmio(bank))
+            .collect::<Vec<_>>();
+        let test = Rk3576GpioTest::new(
+            "rk3576-gpio-test",
+            PinCtrl::new_rk3576(mmio(&mut ioc_memory), None, &gpio_banks),
+            &gpio_banks,
+        )
+        .unwrap();
+        let pin99 = RockchipPinId::new(99).unwrap();
+        let pin55 = RockchipPinId::new(55).unwrap();
+
+        test.pin
+            .set_gpio_direction(pin99, GpioDirection::Output(true))
+            .unwrap();
+
+        let find = |regs: &[(&'static str, u32)], name: &str| {
+            regs.iter()
+                .find(|(reg_name, _)| *reg_name == name)
+                .map(|(_, value)| *value)
+        };
+        let bank3 = test.raw(pin99);
+        assert_eq!(find(&bank3, "dr_l"), Some(0xffff_0008));
+        assert_eq!(find(&bank3, "ddr_l"), Some(0xffff_0008));
+        assert_eq!(find(&bank3, "debounce_l"), Some(0));
+        assert_eq!(find(&bank3, "ext_port"), Some(0));
+        assert_eq!(bank3.len(), GPIO_RAW_REGS.len());
+
+        // The window is per bank: bank 1 is untouched, and any valid pin
+        // (whitelisted or not) selects its own bank.
+        let bank1 = test.raw(pin55);
+        assert_eq!(find(&bank1, "dr_l"), Some(0));
+        assert_eq!(find(&bank1, "ddr_l"), Some(0));
     }
 }
