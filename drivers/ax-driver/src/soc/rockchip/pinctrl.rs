@@ -543,9 +543,11 @@ pub fn rk3576_gpio_set_value(arg: &str, value: bool) -> Result<Rk3576GpioInfo, &
 }
 
 #[cfg(feature = "rk3576-test")]
-pub fn rk3576_gpio_get_value(arg: &str) -> Result<(alloc::string::String, bool), &'static str> {
+pub fn rk3576_gpio_get_value(
+    arg: &str,
+) -> Result<(alloc::string::String, u32, bool), &'static str> {
     let info = rk3576_gpio_info(arg)?;
-    Ok((info.pin, info.value))
+    Ok((info.pin, info.id, info.value))
 }
 
 #[cfg(test)]
