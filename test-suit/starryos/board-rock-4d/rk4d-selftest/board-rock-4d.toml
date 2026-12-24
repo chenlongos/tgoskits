@@ -1,5 +1,5 @@
-# Rock 4D first vertical slice: uart2 device, read-only debugfs bridge,
-# UART2 clock consistency, and the shorted TX/RX loopback path.
+# Rock 4D aggregate slice: device/bridge/clk/cru/timer/gic/pll/pmu/sysreg/
+# mem/gpio/uart cases driven by /root/rk4d-selftest --all.
 cmdline = 'root=/dev/mmcblk0p3 rootfstype=ext4 rootwait rw console=ttyS0,1500000n8 earlycon=uart8250,mmio32,0x2ad40000 init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"'
 board_type = "Rock-4D"
 dtb_file = "os/StarryOS/configs/board/rock-4d.dtb"
@@ -8,4 +8,6 @@ fail_regex = ["(?m)^RK4D_SLICE_FAIL ", "(?i)panicked", "(?i)segmentation fault"]
 [[shell_check_steps]]
 shell_prefix = "root@starry:~#"
 shell_cmd = "/root/rk4d-selftest --all"
-success_regex = ["(?m)^RK4D_SLICE_OK\\s*$"]
+# The GPIO marker pins the slice into the gate: an --all run that silently
+# skipped a slice still ends with a bare RK4D_SLICE_OK.
+success_regex = ["(?m)^RK4D_GPIO_SLICE_OK\\s*$", "(?m)^RK4D_SLICE_OK\\s*$"]
