@@ -139,6 +139,11 @@ fn run_rockchip_test_command(data: &[u8]) {
         "pmu list" => run_pmu_list(),
         command if command.starts_with("pmu status ") => run_pmu_status(command),
         "mem map" => run_mem_map(),
+        "gpio list" => run_gpio_list(),
+        command if command.starts_with("gpio info ") => run_gpio_info(command),
+        command if command.starts_with("gpio dir ") => run_gpio_dir(command),
+        command if command.starts_with("gpio set ") => run_gpio_set(command),
+        command if command.starts_with("gpio get ") => run_gpio_get(command),
         command if command.starts_with("uart loopback-internal ") => {
             run_uart_loopback_internal(command)
         }
@@ -557,6 +562,113 @@ fn run_mem_map() -> alloc::string::String {
         );
     }
     format!("OK mem_map regions={regions} ram_bytes={ram_bytes} reserved_bytes={reserved_bytes}\n{out}")
+}
+
+/// GPIO bridge commands (design §6.9.4): pure string parsing and response
+/// formatting. Whitelist, mux guard, and register access all live in the
+/// `rk3576_gpio_*` helpers inside ax-driver; no MMIO happens here.
+#[cfg(feature = "rk3576-test")]
+fn run_gpio_list() -> alloc::string::String {
+    use alloc::format;
+    use alloc::string::ToString;
+    use alloc::vec::Vec;
+
+    match ax_driver::soc::rk3576_gpio_list() {
+        Ok(summary) => {
+            let whitelist = summary
+                .whitelist
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "OK gpio_list banks={} lines={} whitelist={whitelist}\n",
+                summary.banks, summary.lines
+            )
+        }
+        Err(err) => format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_gpio_info(command: &str) -> alloc::string::String {
+    use alloc::format;
+
+    let arg = command_argument(command, "gpio info ");
+    match ax_driver::soc::rk3576_gpio_info(arg) {
+        Ok(info) => format!(
+            "OK gpio_info pin={} id={} mux={} pull={} drive={} dir={} value={}\n",
+            info.pin,
+            info.id,
+            info.mux,
+            info.pull,
+            info.drive,
+            if info.output { "output" } else { "input" },
+            u8::from(info.value)
+        ),
+        Err(err) => format!("ERR {err}\n"),
+    }
+}
+
+/// `gpio dir <pin> input` or `gpio dir <pin> output=<0|1>`: the initial level
+/// is written before the direction flip by the driver helper (no glitch).
+#[cfg(feature = "rk3576-test")]
+fn run_gpio_dir(command: &str) -> alloc::string::String {
+    use alloc::format;
+    use alloc::string::String;
+
+    let rest = command_argument(command, "gpio dir ");
+    let Some((pin_arg, mode)) = rest.split_once(' ') else {
+        return String::from("ERR EINVAL missing direction\n");
+    };
+    let (output, initial) = match mode {
+        "input" => (false, false),
+        "output=0" => (true, false),
+        "output=1" => (true, true),
+        _ => return format!("ERR EINVAL invalid direction {mode}\n"),
+    };
+    match ax_driver::soc::rk3576_gpio_set_direction(pin_arg, output, initial) {
+        Ok(info) => format!(
+            "OK gpio_dir pin={} dir={} init={}\n",
+            info.pin,
+            if info.output { "output" } else { "input" },
+            u8::from(info.value)
+        ),
+        Err(err) => format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_gpio_set(command: &str) -> alloc::string::String {
+    use alloc::format;
+    use alloc::string::String;
+
+    let rest = command_argument(command, "gpio set ");
+    let Some((pin_arg, value_arg)) = rest.split_once(' ') else {
+        return String::from("ERR EINVAL missing value\n");
+    };
+    let value = match value_arg {
+        "0" => false,
+        "1" => true,
+        _ => return format!("ERR EINVAL invalid value {value_arg}\n"),
+    };
+    match ax_driver::soc::rk3576_gpio_set_value(pin_arg, value) {
+        Ok(info) => format!("OK gpio_set pin={} value={}\n", info.pin, u8::from(info.value)),
+        Err(err) => format!("ERR {err}\n"),
+    }
+}
+
+#[cfg(feature = "rk3576-test")]
+fn run_gpio_get(command: &str) -> alloc::string::String {
+    use alloc::format;
+
+    let arg = command_argument(command, "gpio get ");
+    match ax_driver::soc::rk3576_gpio_get_value(arg) {
+        Ok((pin, id, value)) => {
+            format!("OK gpio_get pin={pin} id={id} value={}\n", u8::from(value))
+        }
+        Err(err) => format!("ERR {err}\n"),
+    }
 }
 
 /// One-shot internal-loopback self-test on the whitelisted non-console port.
