@@ -27,6 +27,11 @@
  *                 anonymous mmap pattern write/read stress (bandwidth is
  *                 printed for reference only, not judged), and an SDMMC
  *                 file write + fsync + read-back DMA check
+ *   gpio          bridge enumeration and config readback of the three
+ *                 whitelisted pins, direction control, writes across two
+ *                 banks, the physical GPIO3-A2 -> GPIO3-A3 loopback over
+ *                 8 alternating rounds, the write-whitelist denials, and the
+ *                 input restore of every pin (failures still run to restore)
  *
  * Markers:
  *   RK4D_BRIDGE_ABSENT_OK
@@ -38,6 +43,8 @@
  *   RK4D_UART_LIST <tty>=ok|console|no-device|no-bridge|error ...
  *   RK4D_MEM_INFO_OK / RK4D_MEM_MAP_OK / RK4D_MEM_STRESS_OK /
  *   RK4D_MEM_PATTERN_OK / RK4D_MEM_DMA_OK / RK4D_MEM_SLICE_OK
+ *   RK4D_GPIO_ENUM_OK / RK4D_GPIO_CFG_OK / RK4D_GPIO_DIR_OK / RK4D_GPIO_WR_OK /
+ *   RK4D_GPIO_LOOP_OK / RK4D_GPIO_DENY_OK / RK4D_GPIO_RST_OK / RK4D_GPIO_SLICE_OK
  *   RK4D_SLICE_LIST / RK4D_SLICE_OK
  *   RK4D_SLICE_FAIL <case> <detail>
  */
@@ -116,6 +123,9 @@
  * (64-byte TX bursts, 48-byte RX trigger). A storm (per-byte RX IRQs or a
  * lost rearm) pushes the delta past one IRQ per 8 payload bytes. */
 #define UART_IRQ_MAX_PER_BYTE 8
+/* GPIO-05 physical loopback: alternating rounds driving GPIO3-A2 and reading
+ * GPIO3-A3 back through the bridge. */
+#define GPIO_LOOP_ROUNDS 8
 
 static int failures;
 /* Selected tty names. uart2 stays the default so --all keeps the first-phase
@@ -2309,6 +2319,236 @@ static void list_uarts(void)
     printf("\n");
 }
 
+/* Run one bridge command and require the response to start with prefix, so a
+ * response can carry dynamic fields the caller does not judge (gpio init= for
+ * a floating input). Reports the failure under case_name and leaves the raw
+ * answer in buffer for the detail line. */
+static int bridge_expect_prefix(const char *case_name, const char *command,
+                                const char *prefix, char *buffer, size_t capacity)
+{
+    if (bridge_command(command, buffer, capacity) < 0) {
+        fail(case_name, "\"%s\": bridge access failed: %s", command, strerror(errno));
+        return -1;
+    }
+    if (strncmp(buffer, prefix, strlen(prefix)) != 0) {
+        fail(case_name, "\"%s\": expected prefix \"%s\", got \"%s\"",
+             command, prefix, buffer);
+        return -1;
+    }
+    return 0;
+}
+
+/* GPIO slice (plan section 6.2): unlike check_cru a failing case does not
+ * return early; every case runs through the input restore so the pins are
+ * never left claimed as outputs. The aggregate marker prints only when all
+ * seven cases passed, judged from the shared failures counter. */
+static void check_gpio(void)
+{
+    static const struct {
+        const char *pin;
+        unsigned long long id;
+    } gpio_pins[3] = {
+        { "GPIO3-A2", 98 }, { "GPIO3-A3", 99 }, { "GPIO0-C4", 20 },
+    };
+    static const struct {
+        const char *pin;
+        unsigned long long id;
+    } gpio_wr_pins[2] = {
+        { "GPIO3-A2", 98 }, { "GPIO0-C4", 20 },
+    };
+    char buffer[BRIDGE_BUFFER];
+    char command[64];
+    char expect[96];
+    int start = failures;
+    int i;
+    int round;
+    int level;
+    int mismatches = 0;
+    int ok;
+
+    /* GPIO-01 enumeration: fixed bank geometry and the exact whitelist. */
+    if (expect_bridge("gpio_enum", "gpio list",
+                      "OK gpio_list banks=5 lines=160"
+                      " whitelist=GPIO3-A2,GPIO3-A3,GPIO0-C4",
+                      "gpio list") != 0) {
+        ok = 0;
+    } else {
+        ok = 1;
+        printf("RK4D_GPIO_ENUM_OK banks=5 lines=160\n");
+    }
+
+    /* GPIO-02 config readback: every whitelisted pin resolves to its frozen
+     * PinId and the pad must currently serve the GPIO function (mux 0). */
+    for (i = 0; i < 3; i++) {
+        snprintf(command, sizeof(command), "gpio info %s", gpio_pins[i].pin);
+        snprintf(expect, sizeof(expect), "OK gpio_info pin=%s id=%llu mux=0",
+                 gpio_pins[i].pin, gpio_pins[i].id);
+        if (bridge_expect_prefix("gpio_cfg", command, expect,
+                                 buffer, sizeof(buffer)) != 0) {
+            ok = 0;
+        }
+    }
+    if (ok) {
+        printf("RK4D_GPIO_CFG_OK\n");
+    }
+
+    /* GPIO-03 direction: drive A2 low (deterministic init), read it back,
+     * then make A3 the loopback input (its pad floats, so no init check). */
+    ok = 1;
+    if (expect_bridge("gpio_dir", "gpio dir GPIO3-A2 output=0",
+                      "OK gpio_dir pin=GPIO3-A2 dir=output init=0",
+                      "A2 output=0") != 0) {
+        ok = 0;
+    }
+    if (bridge_expect_prefix("gpio_dir", "gpio info GPIO3-A2",
+                             "OK gpio_info pin=GPIO3-A2 id=98",
+                             buffer, sizeof(buffer)) != 0) {
+        ok = 0;
+    } else if (strstr(buffer, "dir=output value=0") == NULL) {
+        fail("gpio_dir", "A2 info readback: %s", buffer);
+        ok = 0;
+    }
+    if (bridge_expect_prefix("gpio_dir", "gpio dir GPIO3-A3 input",
+                             "OK gpio_dir pin=GPIO3-A3 dir=input",
+                             buffer, sizeof(buffer)) != 0) {
+        ok = 0;
+    } else if (bridge_expect_prefix("gpio_dir", "gpio info GPIO3-A3",
+                                   "OK gpio_info pin=GPIO3-A3 id=99",
+                                   buffer, sizeof(buffer)) != 0) {
+        ok = 0;
+    } else if (strstr(buffer, "dir=input") == NULL) {
+        fail("gpio_dir", "A3 input readback: %s", buffer);
+        ok = 0;
+    }
+    if (ok) {
+        printf("RK4D_GPIO_DIR_OK\n");
+    }
+
+    /* GPIO-04 write readback on two banks: A2 is already output, C4 (the
+     * user LED, bank 0) gets its direction first. */
+    ok = 1;
+    if (bridge_expect_prefix("gpio_wr", "gpio dir GPIO0-C4 output=0",
+                             "OK gpio_dir pin=GPIO0-C4 dir=output",
+                             buffer, sizeof(buffer)) != 0) {
+        ok = 0;
+    }
+    for (i = 0; i < 2 && ok; i++) {
+        for (level = 1; level >= 0 && ok; level--) {
+            snprintf(command, sizeof(command), "gpio set %s %d",
+                     gpio_wr_pins[i].pin, level);
+            snprintf(expect, sizeof(expect), "OK gpio_set pin=%s value=%d",
+                     gpio_wr_pins[i].pin, level);
+            if (bridge_expect_prefix("gpio_wr", command, expect,
+                                     buffer, sizeof(buffer)) != 0) {
+                ok = 0;
+                break;
+            }
+            snprintf(command, sizeof(command), "gpio get %s", gpio_wr_pins[i].pin);
+            snprintf(expect, sizeof(expect), "OK gpio_get pin=%s id=%llu value=%d",
+                     gpio_wr_pins[i].pin, gpio_wr_pins[i].id, level);
+            if (bridge_expect_prefix("gpio_wr", command, expect,
+                                     buffer, sizeof(buffer)) != 0) {
+                ok = 0;
+            }
+        }
+    }
+    if (ok) {
+        printf("RK4D_GPIO_WR_OK pins=GPIO3-A2,GPIO0-C4\n");
+    }
+
+    /* GPIO-05 physical loopback pin29 -> pin37: re-assert the directions
+     * (cheap after any earlier failure), then alternate A2 for eight rounds
+     * and require A3 to follow every time. */
+    ok = 1;
+    if (bridge_expect_prefix("gpio_loop", "gpio dir GPIO3-A2 output=0",
+                             "OK gpio_dir pin=GPIO3-A2 dir=output",
+                             buffer, sizeof(buffer)) != 0) {
+        ok = 0;
+    }
+    if (bridge_expect_prefix("gpio_loop", "gpio dir GPIO3-A3 input",
+                             "OK gpio_dir pin=GPIO3-A3 dir=input",
+                             buffer, sizeof(buffer)) != 0) {
+        ok = 0;
+    }
+    for (round = 0; ok && round < GPIO_LOOP_ROUNDS; round++) {
+        snprintf(command, sizeof(command), "gpio set GPIO3-A2 %d", round & 1);
+        if (bridge_expect_prefix("gpio_loop", command,
+                                 round & 1 ? "OK gpio_set pin=GPIO3-A2 value=1"
+                                           : "OK gpio_set pin=GPIO3-A2 value=0",
+                                 buffer, sizeof(buffer)) != 0) {
+            ok = 0;
+            break;
+        }
+        snprintf(expect, sizeof(expect),
+                 "OK gpio_get pin=GPIO3-A3 id=99 value=%d", round & 1);
+        if (bridge_command("gpio get GPIO3-A3", buffer, sizeof(buffer)) < 0 ||
+            strcmp(buffer, expect) != 0) {
+            mismatches++;
+        }
+    }
+    if (ok && mismatches == 0) {
+        printf("RK4D_GPIO_LOOP_OK rounds=%d mismatches=0\n", GPIO_LOOP_ROUNDS);
+    } else if (ok) {
+        fail("gpio_loop", "A3 readback differed in %d/%d rounds:"
+             " check the pin29-pin37 jumper before the driver",
+             mismatches, GPIO_LOOP_ROUNDS);
+    }
+
+    /* GPIO-06 denials: writes outside the whitelist and invalid pins must be
+     * refused, while read-only info stays allowed for any valid pin. */
+    ok = 1;
+    if (expect_bridge("gpio_deny", "gpio set GPIO1-C7 1",
+                      "ERR EPERM pin not whitelisted", "non-whitelist set") != 0) {
+        ok = 0;
+    }
+    if (expect_bridge("gpio_deny", "gpio dir 160 input",
+                      "ERR EINVAL invalid pin", "out-of-range dir") != 0) {
+        ok = 0;
+    }
+    if (expect_bridge("gpio_deny", "gpio get not-a-pin",
+                      "ERR EINVAL invalid pin", "unparsable get") != 0) {
+        ok = 0;
+    }
+    if (bridge_expect_prefix("gpio_deny", "gpio info GPIO1-C7",
+                             "OK gpio_info pin=GPIO1-C7 id=55",
+                             buffer, sizeof(buffer)) != 0) {
+        ok = 0;
+    }
+    if (ok) {
+        printf("RK4D_GPIO_DENY_OK\n");
+    }
+
+    /* GPIO-07 restore: always executed, one failing pin must not strand the
+     * others as outputs. */
+    ok = 1;
+    for (i = 0; i < 3; i++) {
+        snprintf(command, sizeof(command), "gpio dir %s input", gpio_pins[i].pin);
+        if (bridge_expect_prefix("gpio_rst", command, "OK gpio_dir",
+                                 buffer, sizeof(buffer)) != 0) {
+            ok = 0;
+            continue;
+        }
+        snprintf(command, sizeof(command), "gpio info %s", gpio_pins[i].pin);
+        if (bridge_command(command, buffer, sizeof(buffer)) < 0) {
+            fail("gpio_rst", "gpio info %s: bridge access failed: %s",
+                 gpio_pins[i].pin, strerror(errno));
+            ok = 0;
+            continue;
+        }
+        if (strstr(buffer, "dir=input") == NULL) {
+            fail("gpio_rst", "%s still not input: %s", gpio_pins[i].pin, buffer);
+            ok = 0;
+        }
+    }
+    if (ok) {
+        printf("RK4D_GPIO_RST_OK\n");
+    }
+
+    if (failures == start) {
+        printf("RK4D_GPIO_SLICE_OK\n");
+    }
+}
+
 /* One selected port at a time: current_uart labels every marker and failure in
  * the section, so a multi-port run stays attributable in the log. */
 static void run_uart_slice(void)
@@ -2326,7 +2566,7 @@ static void run_uart_slice(void)
 
 static const char *const slice_names[] = {
     "device", "bridge", "clk", "cru", "timer", "gic", "pll", "pmu",
-    "sysreg", "mem", "uart",
+    "sysreg", "mem", "gpio", "uart",
 };
 #define SLICE_COUNT (sizeof(slice_names) / sizeof(slice_names[0]))
 
@@ -2364,6 +2604,8 @@ static void run_slice(const char *name, unsigned long long expect_hz)
         check_sysreg();
     } else if (strcmp(name, "mem") == 0) {
         check_mem();
+    } else if (strcmp(name, "gpio") == 0) {
+        check_gpio();
     } else if (strcmp(name, "uart") == 0) {
         run_uart_slice();
     }
