@@ -290,6 +290,11 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
                 .map(Phandle::from)
                 .map(|phandle| map_phandle_reg(fdt, phandle, "pinctrl rockchip,sys-grf"))
                 .transpose()?;
+            #[cfg(feature = "rk3576-test")]
+            plat_dev.register(Rk3576GpioTest::new(
+                "rk3576-gpio-test",
+                PinCtrl::new_rk3576(ioc, sys_grf, &gpio_banks),
+            ));
             PinCtrl::new_rk3576(ioc, sys_grf, &gpio_banks)
         }
         RockchipPinctrlVariant::Rk3588 => PinCtrl::new(SocType::Rk3588, ioc, &gpio_banks),
@@ -349,6 +354,198 @@ fn rockchip_pull_from_rdif_bias(bias: Bias) -> Pull {
 fn align_up_4k(size: usize) -> usize {
     const MASK: usize = 0xfff;
     (size + MASK) & !MASK
+}
+
+/// Writable pins for the board test bridge: `GPIO3-A2` (header pin 29),
+/// `GPIO3-A3` (pin 37) and `GPIO0-C4` (user LED). The two CAN-function pins
+/// have no enabled consumer in the Rock 4D DTB.
+#[cfg(any(feature = "rk3576-test", test))]
+pub(crate) const GPIO_TEST_WHITELIST: [u32; 3] = [98, 99, 20];
+
+/// Normalized pin names reported by the bridge, paired with the ids above.
+#[cfg(any(feature = "rk3576-test", test))]
+pub(crate) const GPIO_TEST_NAMES: [&str; 3] = ["GPIO3-A2", "GPIO3-A3", "GPIO0-C4"];
+
+/// Live GPIO state of one pin; every field is read back from registers.
+#[cfg(any(feature = "rk3576-test", test))]
+pub struct Rk3576GpioInfo {
+    pub pin: alloc::string::String,
+    pub id: u32,
+    pub mux: u32,
+    pub pull: u32,
+    pub drive: u32,
+    pub output: bool,
+    pub value: bool,
+}
+
+/// Test-only provider exposing whitelisted RK3576 GPIO direction and level
+/// operations through the production `PinCtrlOp` methods.
+#[cfg(any(feature = "rk3576-test", test))]
+pub(crate) struct Rk3576GpioTest {
+    name: &'static str,
+    pin: PinCtrl,
+}
+
+#[cfg(any(feature = "rk3576-test", test))]
+impl Rk3576GpioTest {
+    pub(crate) fn new(name: &'static str, pin: PinCtrl) -> Self {
+        Self { name, pin }
+    }
+
+    fn info(&self, pin: RockchipPinId) -> Result<Rk3576GpioInfo, &'static str> {
+        let config = self
+            .pin
+            .get_config(pin)
+            .map_err(|_| "EIO pinctrl config readback failed")?;
+        let direction = self
+            .pin
+            .gpio_direction(pin)
+            .map_err(|_| "EIO gpio direction readback failed")?;
+        let value = self
+            .pin
+            .read_gpio(pin)
+            .map_err(|_| "EIO gpio level readback failed")?;
+        Ok(Rk3576GpioInfo {
+            pin: format!("{pin}"),
+            id: pin.raw(),
+            mux: u32::from(config.mux.bits()),
+            pull: config.pull as u32,
+            drive: config.drive.unwrap_or(0),
+            output: matches!(direction, GpioDirection::Output(_)),
+            value,
+        })
+    }
+
+    /// Gates every write: board allowlist first, then an IOC mux readback
+    /// proving the pin currently serves the GPIO function, so data-register
+    /// writes never glitch a pin owned by another peripheral.
+    fn guard_write(&self, pin: RockchipPinId) -> Result<(), &'static str> {
+        if !GPIO_TEST_WHITELIST.contains(&pin.raw()) {
+            return Err("EPERM pin not whitelisted");
+        }
+        let config = self
+            .pin
+            .get_config(pin)
+            .map_err(|_| "EIO mux readback failed")?;
+        if config.mux.bits() != 0 {
+            return Err("EBUSY pin not in GPIO function");
+        }
+        Ok(())
+    }
+}
+
+/// Parses a decimal pin id (`0..=159`) or a `GPIO3-A2` / `3-a2` style name.
+#[cfg(any(feature = "rk3576-test", test))]
+pub(crate) fn parse_gpio_pin(arg: &str) -> Option<RockchipPinId> {
+    if let Ok(raw) = arg.parse::<u32>() {
+        return RockchipPinId::new(raw);
+    }
+    let lower = arg.to_ascii_lowercase();
+    let (bank_part, pin_part) = lower.split_once('-')?;
+    let bank_part = bank_part.strip_prefix("gpio").unwrap_or(bank_part);
+    let bank = rockchip_soc::BankId::new(bank_part.parse().ok()?)?;
+    let mut chars = pin_part.chars();
+    let group_base: u32 = match chars.next()? {
+        'a' => 0,
+        'b' => 8,
+        'c' => 16,
+        'd' => 24,
+        _ => return None,
+    };
+    let digit = chars.as_str().parse::<u32>().ok()?;
+    if digit > 7 {
+        return None;
+    }
+    RockchipPinId::from_bank_pin(bank, group_base + digit)
+}
+
+#[cfg(any(feature = "rk3576-test", test))]
+impl DriverGeneric for Rk3576GpioTest {
+    fn name(&self) -> &str {
+        self.name
+    }
+}
+
+// SAFETY: Moving the provider does not change the validity or aliasing of
+// its MMIO mappings; register access synchronization remains with the
+// device lock (same argument as `rockchip_soc::PinCtrl`).
+#[cfg(any(feature = "rk3576-test", test))]
+unsafe impl Send for Rk3576GpioTest {}
+
+#[cfg(feature = "rk3576-test")]
+fn with_gpio_test<T>(f: impl FnOnce(&Rk3576GpioTest) -> T) -> Result<T, &'static str> {
+    let device = rdrive::get_one::<Rk3576GpioTest>().ok_or("EIO GPIO test provider not found")?;
+    let driver = device.lock().map_err(|_| "EIO GPIO test lock failed")?;
+    Ok(f(&driver))
+}
+
+/// Bridge-visible GPIO inventory reported by the `gpio list` command.
+#[cfg(feature = "rk3576-test")]
+pub struct Rk3576GpioSummary {
+    pub banks: usize,
+    pub lines: u32,
+    pub whitelist: &'static [&'static str],
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_gpio_list() -> Result<Rk3576GpioSummary, &'static str> {
+    with_gpio_test(|_| Rk3576GpioSummary {
+        banks: GPIO_BANK_COUNT,
+        lines: GPIO_BANK_COUNT as u32 * GPIO_LINES_PER_BANK,
+        whitelist: &GPIO_TEST_NAMES,
+    })
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_gpio_info(arg: &str) -> Result<Rk3576GpioInfo, &'static str> {
+    let pin = parse_gpio_pin(arg).ok_or("EINVAL invalid pin")?;
+    with_gpio_test(|test| test.info(pin))?
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_gpio_set_direction(
+    arg: &str,
+    output: bool,
+    initial: bool,
+) -> Result<Rk3576GpioInfo, &'static str> {
+    let pin = parse_gpio_pin(arg).ok_or("EINVAL invalid pin")?;
+    with_gpio_test(|test| {
+        test.guard_write(pin)?;
+        let direction = if output {
+            GpioDirection::Output(initial)
+        } else {
+            GpioDirection::Input
+        };
+        test.pin
+            .set_gpio_direction(pin, direction)
+            .map_err(|_| "EIO gpio direction write failed")?;
+        test.info(pin)
+    })?
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_gpio_set_value(arg: &str, value: bool) -> Result<Rk3576GpioInfo, &'static str> {
+    let pin = parse_gpio_pin(arg).ok_or("EINVAL invalid pin")?;
+    with_gpio_test(|test| {
+        test.guard_write(pin)?;
+        let direction = test
+            .pin
+            .gpio_direction(pin)
+            .map_err(|_| "EIO gpio direction readback failed")?;
+        if !matches!(direction, GpioDirection::Output(_)) {
+            return Err("EINVAL pin not output");
+        }
+        test.pin
+            .write_gpio(pin, value)
+            .map_err(|_| "EIO gpio value write failed")?;
+        test.info(pin)
+    })?
+}
+
+#[cfg(feature = "rk3576-test")]
+pub fn rk3576_gpio_get_value(arg: &str) -> Result<(alloc::string::String, bool), &'static str> {
+    let info = rk3576_gpio_info(arg)?;
+    Ok((info.pin, info.value))
 }
 
 #[cfg(test)]
@@ -551,5 +748,115 @@ mod tests {
         assert_eq!(ioc_memory[0x4044 / 4], 0xf000_0000);
         assert_eq!(gpio_memory[2][0x00 / 4], 0xffff_0080);
         assert_eq!(gpio_memory[2][0x08 / 4], 0xffff_0080);
+    }
+
+    #[test]
+    fn gpio_test_parses_ids_and_pin_names() {
+        assert_eq!(parse_gpio_pin("98").map(|pin| pin.raw()), Some(98));
+        assert_eq!(parse_gpio_pin("GPIO3-A2").map(|pin| pin.raw()), Some(98));
+        assert_eq!(parse_gpio_pin("3-a2").map(|pin| pin.raw()), Some(98));
+        assert_eq!(parse_gpio_pin("GPIO0-C4").map(|pin| pin.raw()), Some(20));
+        assert!(parse_gpio_pin("160").is_none());
+        assert!(parse_gpio_pin("gpio3-a8").is_none());
+        assert!(parse_gpio_pin("gpio5-a0").is_none());
+        assert!(parse_gpio_pin("gpio3-").is_none());
+        assert!(parse_gpio_pin("").is_none());
+    }
+
+    #[test]
+    fn gpio_test_write_guard_enforces_whitelist_and_mux() {
+        let mut ioc_memory = vec![0_u32; (0xb398 + 4) / 4];
+        let mut gpio_memory: Vec<Vec<u32>> = (0..5).map(|_| vec![0_u32; 0x200 / 4]).collect();
+        let gpio_banks = gpio_memory
+            .iter_mut()
+            .map(|bank| mmio(bank))
+            .collect::<Vec<_>>();
+        let test = Rk3576GpioTest::new(
+            "rk3576-gpio-test",
+            PinCtrl::new_rk3576(mmio(&mut ioc_memory), None, &gpio_banks),
+        );
+        let pin98 = RockchipPinId::new(98).unwrap();
+
+        assert_eq!(
+            test.guard_write(RockchipPinId::new(55).unwrap()),
+            Err("EPERM pin not whitelisted")
+        );
+        assert_eq!(
+            test.guard_write(RockchipPinId::new(21).unwrap()),
+            Err("EPERM pin not whitelisted")
+        );
+
+        // RK3576 pin 98 mux field lives at IOC 0x4060 bits 8..12; function 1
+        // means the pad serves a non-GPIO peripheral and writes must be refused.
+        ioc_memory[0x4060 / 4] = 0x0000_0100;
+        assert_eq!(
+            test.guard_write(pin98),
+            Err("EBUSY pin not in GPIO function")
+        );
+        let info = test.info(pin98).unwrap();
+        assert_eq!((info.pin.as_str(), info.id, info.mux), ("GPIO3-A2", 98, 1));
+
+        ioc_memory[0x4060 / 4] = 0;
+        assert!(test.guard_write(pin98).is_ok());
+    }
+
+    #[test]
+    fn gpio_test_direction_and_level_use_register_halves() {
+        let mut ioc_memory = vec![0_u32; (0xb398 + 4) / 4];
+        let mut gpio_memory: Vec<Vec<u32>> = (0..5).map(|_| vec![0_u32; 0x200 / 4]).collect();
+        let gpio_banks = gpio_memory
+            .iter_mut()
+            .map(|bank| mmio(bank))
+            .collect::<Vec<_>>();
+        let test = Rk3576GpioTest::new(
+            "rk3576-gpio-test",
+            PinCtrl::new_rk3576(mmio(&mut ioc_memory), None, &gpio_banks),
+        );
+        let pin98 = RockchipPinId::new(98).unwrap();
+        let pin99 = RockchipPinId::new(99).unwrap();
+        let led = RockchipPinId::new(20).unwrap();
+
+        test.pin
+            .set_gpio_direction(pin98, GpioDirection::Output(false))
+            .unwrap();
+        // GPIO3 is bank 3: DDR_L bit2 marks output, DR_L stays low.
+        assert_eq!(gpio_memory[3][0x08 / 4], 0xffff_0004);
+        assert_eq!(gpio_memory[3][0x00 / 4], 0xffff_0000);
+        assert!(test.info(pin98).unwrap().output);
+        assert!(!test.info(pin98).unwrap().value);
+
+        test.pin.write_gpio(pin98, true).unwrap();
+        assert_eq!(gpio_memory[3][0x00 / 4], 0xffff_0004);
+        assert!(test.info(pin98).unwrap().value);
+        // The neighbouring whitelisted line in the same half is untouched.
+        assert!(!test.info(pin99).unwrap().value);
+
+        // GPIO0-C4 is bit 20 of bank 0, so it lands in the DR_H half alone.
+        test.pin
+            .set_gpio_direction(led, GpioDirection::Output(true))
+            .unwrap();
+        assert_eq!(gpio_memory[0][0x04 / 4], 0xffff_0010);
+        assert_eq!(gpio_memory[0][0x00 / 4], 0xffff_0000);
+        assert!(test.info(led).unwrap().value);
+
+        // Pin 15 / 16 straddle the l/h boundary without clobbering each other.
+        test.pin
+            .set_gpio_direction(RockchipPinId::new(15).unwrap(), GpioDirection::Output(true))
+            .unwrap();
+        test.pin
+            .set_gpio_direction(RockchipPinId::new(16).unwrap(), GpioDirection::Output(true))
+            .unwrap();
+        assert_eq!(gpio_memory[0][0x00 / 4], 0xffff_8000);
+        // DR_H keeps the LED bit4 and gains pin 16's bit0.
+        assert_eq!(gpio_memory[0][0x04 / 4], 0xffff_0011);
+
+        // Input direction clears the DDR bit; the level still reads back DR.
+        test.pin
+            .set_gpio_direction(pin98, GpioDirection::Input)
+            .unwrap();
+        assert_eq!(gpio_memory[3][0x08 / 4], 0xffff_0000);
+        let info = test.info(pin98).unwrap();
+        assert!(!info.output);
+        assert!(info.value);
     }
 }
