@@ -2713,17 +2713,13 @@ int main(int argc, char **argv)
             run_slice(selected[i], expect_hz);
         }
     } else {
-        check_device();
-        check_bridge();
-        check_clk(expect_hz);
-        check_cru();
-        check_timer();
-        check_gic();
-        check_pll();
-        check_pmu();
-        check_sysreg();
-        check_mem();
-        run_uart_slice();
+        /* --all walks the registered slice list, so a new slice cannot be
+         * added to --slice while being forgotten here. */
+        size_t s;
+
+        for (s = 0; s < SLICE_COUNT; s++) {
+            run_slice(slice_names[s], expect_hz);
+        }
     }
 
     if (failures != 0) {
