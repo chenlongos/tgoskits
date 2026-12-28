@@ -7711,6 +7711,7 @@ dependencies = [
  "sg200x-bsp",
  "slab",
  "some-serial",
+ "someboot",
  "spin",
  "starry-process",
  "starry-signal",
