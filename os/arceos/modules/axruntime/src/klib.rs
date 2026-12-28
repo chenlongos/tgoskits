@@ -61,7 +61,46 @@ fn clean_invalidate_dcache_to_poc(addr: VirtAddr, size: usize) {
     }
 }
 
-#[cfg(all(feature = "paging", not(target_arch = "aarch64")))]
+/// T-Head C9xx (C906/C910) data-cache maintenance over a virtual-address range:
+/// `dcache.civa a0` (clean and invalidate the line holding the address) for
+/// every 64-byte line, then `sync.s` (wait until all cache operations have
+/// completed). The instructions are emitted as raw words because the toolchain
+/// may not enable `xtheadcmo`; the encodings are the ones Linux uses for the
+/// same cores (`THEAD_flush_A0` / `THEAD_SYNC_S` in
+/// `arch/riscv/include/asm/errata_list.h`).
+///
+/// This is the RISC-V counterpart of Linux's `arch_dma_prep_coherent()`: a page
+/// handed to DMA may still own dirty cache lines from its previous user, and
+/// those lines would be written back over the device's data at any later
+/// eviction. Skipping it corrupts blocks at cache-line granularity whenever a
+/// recycled page is used as a DMA bounce buffer.
+#[cfg(all(feature = "paging", target_arch = "riscv64", feature = "thead-cmo"))]
+fn clean_invalidate_dcache_to_poc(addr: VirtAddr, size: usize) {
+    const LINE_SIZE: usize = 64;
+    if size == 0 {
+        return;
+    }
+    let start = addr.as_usize() & !(LINE_SIZE - 1);
+    let end = addr.as_usize() + size;
+    let mut line = start;
+    unsafe {
+        while line < end {
+            core::arch::asm!(
+                ".long 0x0275000b",
+                in("a0") line,
+                options(nostack, preserves_flags)
+            );
+            line += LINE_SIZE;
+        }
+        core::arch::asm!(".long 0x0190000b", options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(all(
+    feature = "paging",
+    not(target_arch = "aarch64"),
+    not(all(target_arch = "riscv64", feature = "thead-cmo"))
+))]
 fn clean_invalidate_dcache_to_poc(_addr: VirtAddr, _size: usize) {}
 
 #[cfg(all(feature = "paging", target_arch = "aarch64"))]

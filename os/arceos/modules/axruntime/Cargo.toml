@@ -33,6 +33,10 @@ uspace = ["ax-hal/uspace", "ax-task?/uspace"]
 lockdep = ["ax-fs-ng?/lockdep"]
 stack-guard-page = ["ipi", "multitask", "paging", "ax-task?/stack-guard-page"]
 stack-protector = []
+# Use the T-Head C9xx (C906/C910) cache maintenance instructions when a page is
+# switched between cached and DMA (uncached) mappings. Enable only for T-Head
+# cores: the instructions are illegal on other RISC-V implementations.
+thead-cmo = []
 tls = ["ax-hal/tls", "ax-task?/tls"]
 
 display = ["paging", "dep:ax-display", "ax-driver/display"]
