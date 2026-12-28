@@ -94,6 +94,11 @@ pub fn init(args: &[String], envs: &[String]) {
 
     let task = {
         let _guard = NoPreemptIrqSave::new();
+        #[cfg(target_arch = "riscv64")]
+        crate::pseudofs::proc::INIT_TICKS.store(
+            ax_runtime::hal::time::current_ticks() as usize,
+            core::sync::atomic::Ordering::Relaxed,
+        );
         let task = spawn_task(task);
         add_task_to_table(&task);
         tty::arm_console_irq();

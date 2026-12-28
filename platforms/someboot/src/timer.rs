@@ -1,5 +1,10 @@
 use core::time::Duration;
 
+/// Raw counter before the primary hart prints its first line. No timer frequency
+/// lookup until the platform and device tree are fully available.
+#[cfg(target_arch = "riscv64")]
+pub static FIRST_LOG_TICKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 use crate::ArchTrait;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;

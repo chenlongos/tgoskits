@@ -163,6 +163,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 /// Number of CPUs that have completed initialization.
 static INITED_CPUS: AtomicUsize = AtomicUsize::new(0);
 
+/// Timer samples at driver discovery, filesystem mount and network setup.
+#[cfg(target_arch = "riscv64")]
+pub static BOOT_TICKS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
 fn is_init_ok() -> bool {
     INITED_CPUS.load(Ordering::Acquire) == ax_hal::cpu_num()
 }
@@ -294,7 +298,11 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     #[cfg(feature = "aic8800-wifi")]
     wifi_glue::install_runtime();
 
+    #[cfg(target_arch = "riscv64")]
+    BOOT_TICKS[0].store(ax_hal::time::current_ticks() as usize, Ordering::Relaxed);
     devices::probe_all_devices();
+    #[cfg(target_arch = "riscv64")]
+    BOOT_TICKS[1].store(ax_hal::time::current_ticks() as usize, Ordering::Relaxed);
 
     #[cfg(feature = "rtc")]
     ax_println!(
@@ -303,6 +311,8 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     );
 
     fs::init(ax_hal::boot::bootargs());
+    #[cfg(target_arch = "riscv64")]
+    BOOT_TICKS[2].store(ax_hal::time::current_ticks() as usize, Ordering::Relaxed);
 
     #[cfg(feature = "display")]
     devices::init_display();
@@ -312,6 +322,8 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
 
     #[cfg(feature = "net")]
     devices::init_net();
+    #[cfg(target_arch = "riscv64")]
+    BOOT_TICKS[3].store(ax_hal::time::current_ticks() as usize, Ordering::Relaxed);
 
     #[cfg(feature = "vsock")]
     devices::init_vsock();

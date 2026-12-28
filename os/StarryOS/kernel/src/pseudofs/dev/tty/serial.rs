@@ -642,6 +642,10 @@ impl TtyWrite for SerialWriter {
             }
             written += count;
         }
+        #[cfg(target_arch = "riscv64")]
+        if self.backend.number == 0 {
+            crate::pseudofs::proc::boot_console(buf);
+        }
     }
 
     fn try_write(&self, buf: &[u8]) -> usize {
@@ -655,6 +659,10 @@ impl TtyWrite for SerialWriter {
             return 0;
         };
         let (count, outcome) = self.backend.submit_tx(buf);
+        #[cfg(target_arch = "riscv64")]
+        if self.backend.number == 0 {
+            crate::pseudofs::proc::boot_console(&buf[..count]);
+        }
         publish_serial_outcome(&self.backend, outcome, false);
         count
     }

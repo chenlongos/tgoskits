@@ -71,6 +71,7 @@ fn primary_entry(fdt_addr: usize) -> ! {
     }
 
     <<super::Arch as crate::ArchTrait>::Console as crate::console::ArchConsoleOps>::init();
+    crate::timer::FIRST_LOG_TICKS.store(crate::timer::ticks(), core::sync::atomic::Ordering::Relaxed);
     println!("RISC-V64 SBI kernel entry.");
 
     let kernel_code_start_lma = ext_sym_addr!(_head);

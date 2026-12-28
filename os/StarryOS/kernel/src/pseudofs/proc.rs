@@ -1404,6 +1404,54 @@ impl SimpleDirOps for ProcFsHandler {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+pub(crate) static INIT_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_arch = "riscv64")]
+static PROMPT_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Observe only the shell prompt token on the console. Never retain the stream.
+/// Caller holds the serial output lock. Writes can split the token at any byte.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn boot_console(bytes: &[u8]) {
+    const PROMPT: &[u8] = b"root@starry:/root # ";
+    static PREFIX: AtomicUsize = AtomicUsize::new(0);
+    if PROMPT_TICKS.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let mut n = PREFIX.load(Ordering::Relaxed);
+    for &b in bytes {
+        if PROMPT[n] == b {
+            n += 1;
+            if n == PROMPT.len() {
+                PROMPT_TICKS.store(
+                    ax_runtime::hal::time::current_ticks() as usize,
+                    Ordering::Relaxed,
+                );
+                n = 0;
+                break;
+            }
+        } else {
+            n = usize::from(PROMPT[0] == b);
+        }
+    }
+    PREFIX.store(n, Ordering::Relaxed);
+}
+
+#[cfg(target_arch = "riscv64")]
+fn boot_times() -> String {
+    let us = |v: &AtomicUsize| {
+        ax_runtime::hal::time::ticks_to_nanos(v.load(Ordering::Relaxed) as u64) / 1000
+    };
+    let [probe, drivers, fs, net] = ax_runtime::BOOT_TICKS.each_ref().map(us);
+    let prompt = us(&PROMPT_TICKS);
+    let entry = us(&someboot::timer::FIRST_LOG_TICKS);
+    let init = us(&INIT_TICKS);
+    format!(
+        "v1 entry={entry} probe={probe} drivers={drivers} fs={fs} net={net} init={init} prompt={prompt}\n"
+    )
+}
+
 fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     let mut root = DirMapping::new();
     root.add(
@@ -1439,6 +1487,8 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         "cpuinfo",
         SimpleFile::new_regular(fs.clone(), || Ok(render_cpuinfo())),
     );
+    #[cfg(target_arch = "riscv64")]
+    root.add("boot_timing", SimpleFile::new_regular(fs.clone(), || Ok(boot_times())));
     root.add(
         "uptime",
         SimpleFile::new_regular(fs.clone(), || {
